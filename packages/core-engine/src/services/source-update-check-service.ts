@@ -24,6 +24,8 @@ import { fail, ok } from "@skill-flow/integration/utils/result";
 import type { SourceCheckoutService } from "./source-checkout-service.js";
 
 export type SourceUpdateCheckOptions = {
+  /** Inspect the disposable checkout before the check releases it. */
+  inspectPrepared?: (checkout: string, leaves: LeafRecord[]) => Promise<void>;
   sourceIds?: string[];
   projectIds?: string[];
   includeExternal?: boolean;
@@ -157,6 +159,7 @@ export class SourceUpdateCheckService {
     }
 
     try {
+      await options.inspectPrepared?.(prepared.data.checkoutPath, prepared.data.leafs);
       const oldLeafs = state.lockFile.leafInventory.filter((leaf) => leaf.sourceId === source.id);
       const diff = diffSourceInventories(source.id, oldLeafs, prepared.data.leafs);
       const localChanges = await this.findLocalChanges(

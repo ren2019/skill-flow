@@ -55,6 +55,26 @@ describe.sequential("source lifecycle", () => {
     if (!applied.ok) expect(applied.errors[0]?.code).toBe("SOURCE_EXTERNAL");
   });
 
+  test("untracking an external source preserves the installed files even with a stale projection", async () => {
+    const root = process.env.SKILL_FLOW_TARGET_CODEX!;
+    const target = path.join(root, "agent-reach");
+    const content = skillDoc("agent-reach", "Installed by an external program.");
+    await writeRepoFiles(target, { "SKILL.md": content });
+    const app = new SkillFlowApp();
+    const adopted = await app.adoptExternalSource([target], { displayName: "Agent Reach" });
+    if (!adopted.ok) throw new Error("Adoption failed");
+    const sourceId = adopted.data.manifest.id;
+    const state = await view(app);
+    state.lockFile.projections.push({
+      target: "codex", sourceId, leafId: adopted.data.lock.leafIds[0]!, targetPath: target,
+      targetRootPath: root, strategy: "copy", contentHash: "stale", status: "active", updatedAt: new Date().toISOString(),
+    });
+    await v2(app).writeState(state);
+    expect((await app.uninstall([sourceId])).ok).toBe(true);
+    expect((await view(app)).lockFile.sources[sourceId]).toBeUndefined();
+    expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe(content);
+  });
+
   test("refreshes external inventory and rejects duplicate observed paths", async () => {
     const externalPath = path.join(sandbox.sandboxRoot, "external-refresh");
     await writeRepoFiles(externalPath, {

@@ -6,6 +6,9 @@
   "main": "dist/index.js",
   "exports": {
     ".": "./dist/index.js",
+    "./fork-audit": "./dist/fork-audit.js",
+    "./codex-policy": "./dist/codex-policy.js",
+    "./codex-yaml": "./dist/codex-yaml.js",
     "./runtime": "./dist/runtime.js",
     "./workflow-service": "./dist/workflow-service.js",
     "./config-coordinator": "./dist/config-coordinator.js"

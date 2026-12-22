@@ -182,6 +182,7 @@ import { RecentProjectService } from "@skill-flow/core-engine/services/recent-pr
 import { SkillUsageService } from "@skill-flow/core-engine/services/skill-usage-service";
 import { SourceAuthorityService } from "@skill-flow/core-engine/services/source-authority-service";
 import { SourceCheckoutService } from "@skill-flow/core-engine/services/source-checkout-service";
+import { checkWithPolicies, type PolicyUpdateCheck, type Replay } from "./codex-update.js";
 import { SourceUpdateCheckService, type SourceUpdateCheckOptions } from "@skill-flow/core-engine/services/source-update-check-service";
 import { SkillRouterPlanner } from "@skill-flow/core-engine/services/skill-router";
 import { BackupStore } from "@skill-flow/core-engine/services/backup-store";
@@ -354,6 +355,7 @@ type SourceTargetUpdateOptions = {
   allSkills?: boolean;
 };
 type UpdateSourcesOptions = {
+  confirmPolicies?: string;
   /** Bridge Protocol 1.0 compatibility field; updateSources re-checks under the mutation lock. */
   checkToken?: string;
   resolutions?: UpdateResolution[];
@@ -5730,14 +5732,14 @@ export class SkillFlowApp {
   }
 
   /** Dry-run update check: validates the recovery journal and never writes update cache or authority state. */
-  async previewUpdateCheck(options: SourceUpdateCheckOptions = {}): Promise<Result<UpdateCheckResult>> {
+  async previewUpdateCheck(options: SourceUpdateCheckOptions = {}): Promise<Result<PolicyUpdateCheck>> {
     if (await this.hasActiveRecoveryJournal()) {
       return fail({
         code: "RECOVERY_REQUIRED",
         message: "An active recovery journal exists. Run a mutating command or doctor to complete recovery before planning.",
       });
     }
-    return this.sourceUpdateCheckService.check({ ...options, persistCache: false });
+    return checkWithPolicies(this.stateStore, this.sourceUpdateCheckService, { ...options, persistCache: false });
   }
 
   async updateSources(
@@ -5776,8 +5778,14 @@ export class SkillFlowApp {
     onProgress?: (progress: SourceUpdateProgress) => void,
     options: UpdateSourcesOptions = {},
   ): Promise<Result<SourceUpdateResult>> {
-    const check = await this.sourceUpdateCheckService.check(sourceIds ? { sourceIds } : {});
+    const replays: Replay[] = [];
+    const check = await checkWithPolicies(this.stateStore, this.sourceUpdateCheckService,
+      sourceIds ? { sourceIds } : {}, replays);
     if (!check.ok) return fail(check.errors, check.warnings);
+    if (check.data.codexReplay?.confirmation !== options.confirmPolicies) {
+      return fail({ code: "CODEX_REPLAY_CONFIRMATION_REQUIRED",
+        message: "Review update --dry-run and pass its current --confirm-policies digest." });
+    }
 
     const resolutions = new Map(
       (options.resolutions ?? []).map((resolution) => [`${resolution.sourceId}\0${resolution.leafId}`, resolution.action]),
@@ -5866,7 +5874,7 @@ export class SkillFlowApp {
       }
     }
 
-    const updated = await this.sourceLifecycle.updateSources(sourceIds, onProgress);
+    const updated = await this.sourceLifecycle.updateSources(sourceIds, onProgress, replays);
     if (!updated.ok) return updated;
     return ok({ ...updated.data, ...(backups.length ? { backups } : {}) }, [...check.warnings, ...updated.warnings]);
   }

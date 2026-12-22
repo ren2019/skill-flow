@@ -56,6 +56,7 @@ export function registerUpdateCommands(program: Command, getApp: () => SkillFlow
     .argument("[sourceId]", "Optional skills group id")
     .option("--all", "Update all registered skills groups")
     .option("--mode <mode>", "Update mode: apply-safe")
+    .option("--confirm-policies <digest>", "Confirm the reviewed Codex replay from --dry-run")
     .option("--archive <policy>", "Backup archive policy: required or best-effort")
     .option("--resolutions <fileOrDash>", "JSON file (or '-' for stdin) with UpdateResolution[]")
     .option("--dry-run", "Run check-updates to preview planned updates without mutating state")
@@ -66,6 +67,7 @@ export function registerUpdateCommands(program: Command, getApp: () => SkillFlow
         all?: boolean;
         mode?: string;
         archive?: string;
+        confirmPolicies?: string;
         resolutions?: string;
         dryRun?: boolean;
         json?: boolean;
@@ -127,6 +129,9 @@ export function registerUpdateCommands(program: Command, getApp: () => SkillFlow
             `  ${item.sourceId}  status:${item.status}  +${item.added.length}  -${item.removed.length}  ~${item.changed.length}  localChanges:${item.localChanges.length}`,
           );
         }
+        if (checked.data.codexReplay) {
+          console.log("Codex replay:", JSON.stringify(checked.data.codexReplay, null, 2));
+        }
         printTextWarnings(checked.warnings);
         return;
       }
@@ -167,6 +172,7 @@ export function registerUpdateCommands(program: Command, getApp: () => SkillFlow
           ? { archive: archivePolicy }
           : {}),
         ...(resolutions ? { resolutions } : {}),
+        ...(options.confirmPolicies ? { confirmPolicies: options.confirmPolicies } : {}),
       });
       if (!result.ok) {
         emitFailure({

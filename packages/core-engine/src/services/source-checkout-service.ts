@@ -293,7 +293,7 @@ export class SourceCheckoutService {
       return trimmed;
     }
 
-    if (/^[^/\s]+\/[^/\s]+$/.test(trimmed)) {
+    if (/^[^/@:\s]+\/[^/\s]+$/.test(trimmed)) {
       return `https://github.com/${trimmed}.git`;
     }
 
@@ -786,7 +786,9 @@ export class SourceCheckoutService {
     const owner = parts[0];
     const rawRepo = parts[1];
     const requestedPath = parts.slice(2).join("/");
-    if (!owner || !rawRepo || !requestedPath) {
+    // SCP locators put the host and first group in the first segment.
+    // A slash after that group is not a GitHub Skill subdirectory.
+    if (!owner || /[@:]/.test(owner) || !rawRepo || !requestedPath) {
       return null;
     }
 

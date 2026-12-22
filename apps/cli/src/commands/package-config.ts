@@ -1,0 +1,117 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { inspect } from "./external-check.js";
+import { resolveTool } from "./external-install.js";
+
+type Entry = { entry: string; name: string; roots: string[] };
+export type PackageConfig = {
+  manager: "brew" | "npm" | "uv";
+  managerSha256: string;
+  package: string;
+  source: string;
+  install: string[];
+  update: string[];
+  check: string[];
+  app?: { path: string; bundleId: string; launcher: string };
+  cli: Entry[];
+  skills: (Entry & { sourceId: string; leafId: string; private: boolean })[];
+};
+
+export const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+const simple = /^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/;
+function requireValid(value: unknown): asserts value {
+  if (!value) throw new Error("Invalid external package configuration.");
+}
+function keys(value: unknown, allowed: string[]) {
+  requireValid(value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).every(key => allowed.includes(key)));
+}
+function text(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 1024 && !/[\x00-\x1f\x7f]/.test(value);
+}
+function exact(args: unknown, ...allowed: string[][]) {
+  requireValid(allowed.some(row => JSON.stringify(args) === JSON.stringify(row)));
+}
+
+// The reviewed document chooses argv, never an interpreter, shell string or
+// executable path. Restrict each transport to single-package operations.
+function validate(c: PackageConfig) {
+  keys(c, ["manager", "managerSha256", "package", "source", "install", "update", "check", "app", "cli", "skills"]);
+  const name = c.package;
+  requireValid(text(name) && text(c.source) && text(c.managerSha256) && /^[a-f0-9]{64}$/.test(c.managerSha256));
+  if (c.manager === "brew") {
+    requireValid(simple.test(name) && c.source === name && c.app);
+    keys(c.app, ["path", "bundleId", "launcher"]);
+    requireValid(text(c.app.path) && path.isAbsolute(c.app.path) && c.app.path.endsWith(".app") && path.resolve(c.app.path) === c.app.path &&
+      text(c.app.bundleId) && simple.test(c.app.bundleId) && text(c.app.launcher) &&
+      /^Contents\/[A-Za-z0-9 ._+{}\/-]+$/.test(c.app.launcher) && !c.app.launcher.split("/").includes(".."));
+    exact(c.install, ["install", "--cask", name]);
+    exact(c.update, ["upgrade", "--cask", name]);
+    exact(c.check, ["list", "--cask", "--versions"]);
+  } else if (c.manager === "npm") {
+    requireValid(!c.app && /^(?:@[a-z0-9][a-z0-9.-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name) && c.source === name);
+    exact(c.install, ["install", "-g", name], ["install", "-g", name + "@latest"]);
+    exact(c.update, ["update", "-g", name], ["install", "-g", name + "@latest"]);
+    exact(c.check, ["ls", "-g", "--depth=0", "--json", "--long"]);
+  } else {
+    requireValid(!c.app && c.manager === "uv" && simple.test(name) &&
+      (c.source === name || /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/releases\/latest\/download\/[\w.-]+\.zip$/.test(c.source)));
+    exact(c.install, ["tool", "install", c.source]);
+    exact(c.update, ["tool", "upgrade", name]);
+    exact(c.check, ["tool", "list", "--show-paths"]);
+  }
+  requireValid(Array.isArray(c.cli) && Array.isArray(c.skills) && c.cli.length && c.cli.length + c.skills.length <= 64);
+  for (const row of c.cli) keys(row, ["entry", "name", "roots"]);
+  for (const row of c.skills) {
+    keys(row, ["entry", "name", "roots", "sourceId", "leafId", "private"]);
+    requireValid(text(row.sourceId) && text(row.leafId) && typeof row.private === "boolean");
+  }
+  const ids = new Set<string>();
+  for (const row of [...c.cli, ...c.skills]) {
+    const id = JSON.stringify(["leafId" in row, row.entry, row.name]);
+    requireValid(text(row.entry) && text(row.name) && simple.test(row.name) && !ids.has(id) &&
+      Array.isArray(row.roots) && row.roots.length && row.roots.length <= 32 &&
+      row.roots.every((root: unknown) => text(root) && path.isAbsolute(root)));
+    ids.add(id);
+  }
+}
+
+export async function reviewedConfig(id: string) {
+  requireValid(simple.test(id));
+  const file = path.join(await fs.realpath(os.homedir()), ".config/skill-flow/packages", id + ".json");
+  const stat = await fs.lstat(file);
+  requireValid(stat.isFile() && stat.nlink === 1 && stat.size <= 65536 && stat.uid === process.getuid?.() &&
+    (stat.mode & 0o077) === 0 && await fs.realpath(file) === file);
+  const raw = await fs.readFile(file, "utf8");
+  const config: PackageConfig = JSON.parse(raw);
+  validate(config);
+  return { file, config, review: digest(raw) };
+}
+
+export function checks(c: PackageConfig) {
+  return c.manager === "brew" ? [c.check, ["outdated", "--cask", "--quiet", c.package]] : [c.check];
+}
+
+export async function managerPath(c: PackageConfig) {
+  const executable = await resolveTool(c.manager);
+  const file = executable && await inspect(executable, true);
+  if (!executable || !file || file.problem || file.sha256 !== c.managerSha256) {
+    throw new Error("Manager missing or changed.");
+  }
+  return executable;
+}
+
+export async function runManager(c: PackageConfig, executable: string, args: string[], write = false) {
+  if (await managerPath(c) !== executable) throw new Error("Manager changed.");
+  const { stdout } = await promisify(execFile)(executable, args, {
+    shell: false, cwd: os.homedir(), timeout: write ? 120000 : 10000, maxBuffer: 4 * 1024 * 1024,
+    env: { HOME: os.homedir(), CI: "1", PATH: [path.dirname(process.execPath), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(path.delimiter),
+      HOMEBREW_NO_AUTO_UPDATE: "1", HOMEBREW_NO_INSTALL_UPGRADE: "1", HOMEBREW_NO_INSTALL_CLEANUP: "1", HOMEBREW_NO_ANALYTICS: "1",
+      npm_config_update_notifier: "false", npm_config_audit: "false", npm_config_fund: "false" },
+  });
+  return stdout;
+}

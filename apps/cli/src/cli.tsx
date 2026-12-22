@@ -29,6 +29,9 @@ import {
   projectRecordFields,
   toCompactListItem,
 } from "./views/agent-views.js";
+import { registerExternalCommands } from "./commands/external.js";
+import { registerAudit } from "./commands/audit.js";
+import { registerPolicy } from "./commands/codex-policy.js";
 import { registerMetaCommands } from "./commands/meta.js";
 import { registerInspectCommand } from "./commands/inspect.js";
 import { registerApplyCommand } from "./commands/apply.js";
@@ -54,6 +57,8 @@ program
   .version(packageJson.version);
 
 registerMetaCommands(program);
+registerAudit(program);
+registerPolicy(program);
 registerInspectCommand(program, getApp);
 registerApplyCommand(program, getApp);
 registerImportCommand(program, getApp);
@@ -237,6 +242,8 @@ program
 const externalProgram = program
   .command("external")
   .description("Inspect and update externally managed skill sources");
+
+registerExternalCommands(externalProgram);
 
 externalProgram
   .command("status")

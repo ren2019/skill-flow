@@ -1,3 +1,4 @@
+import { stagePolicies, type Replay } from "./codex-update.js";
 import path from "node:path";
 import type {
   ChannelAdapter,
@@ -148,14 +149,21 @@ export class SourceLifecycle {
         locator: source.locator,
         displayName: source.displayName,
       }));
-    const importedCleanupWarnings = await deploymentReconciler.cleanupImportedTargetPaths({
-      manifest: state.manifest,
-      lockFile: state.lockFile,
-      sourceIds,
-      adapters: createAdaptersForPreferences(state.preferences),
-    });
+    // An old projection is not authority to delete an externally owned installation.
+    const managedIds = sourceIds.filter(id =>
+      state.manifest.sources.find(source => source.id === id)?.ownership !== "external" &&
+      state.lockFile.sources[id]?.ownership !== "external",
+    );
+    const importedCleanupWarnings = managedIds.length
+      ? await deploymentReconciler.cleanupImportedTargetPaths({
+          manifest: state.manifest,
+          lockFile: state.lockFile,
+          sourceIds: managedIds,
+          adapters: createAdaptersForPreferences(state.preferences),
+        })
+      : [];
 
-    for (const sourceId of sourceIds) {
+    for (const sourceId of managedIds) {
       const projections = state.lockFile.projections.filter(
         (projection) => projection.sourceId === sourceId,
       );
@@ -304,6 +312,7 @@ export class SourceLifecycle {
   async updateSources(
     sourceIds?: string[],
     onProgress?: (progress: SourceUpdateProgress) => void,
+    replays: Replay[] = [],
   ): Promise<Result<SourceUpdateResult>> {
     const {
       stateStore,
@@ -432,15 +441,22 @@ export class SourceLifecycle {
               });
               appendWarnings(planned.warnings);
               if (!planned.ok) return fail<SourceUpdateResultItem[]>(planned.errors, planned.warnings);
-              await transaction.prepareTargetMutations(planned.data.actions);
-              const applied = await deploymentReconciler.apply({
-                lockFile,
-                actions: planned.data.actions,
-                adapters,
-              });
-              appendWarnings(applied.warnings);
-              if (!applied.ok) return fail<SourceUpdateResultItem[]>(applied.errors, applied.warnings);
-              await stateStore.writeState({ ...state, manifest, lockFile });
+              const policies = await stagePolicies(stateStore, planned.data.actions,
+                replays.filter(replay => replay.sourceId === sourceId));
+              try {
+                await transaction.prepareTargetMutations(planned.data.actions);
+                const applied = await deploymentReconciler.apply({
+                  lockFile,
+                  actions: planned.data.actions,
+                  adapters,
+                });
+                appendWarnings(applied.warnings);
+                if (!applied.ok) return fail<SourceUpdateResultItem[]>(applied.errors, applied.warnings);
+                await policies.verify();
+                await stateStore.writeState({ ...state, manifest, lockFile });
+              } finally {
+                await policies.cleanup();
+              }
               return ok(updated.updated);
             },
           },
