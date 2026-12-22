@@ -40,7 +40,14 @@ struct DesktopSettingsStore {
             selectedProjectScope: loadSelectedProjectScope(),
             recentProjectScopes: loadRecentProjectScopes(),
             agentDisplayPreferences: AgentDisplayCatalog.normalize(loadAgentDisplayPreferences(), customAgents: loadCustomAgents()),
-            customAgents: loadCustomAgents()
+            customAgents: loadCustomAgents(),
+            skillUpdateEnabled: userDefaults.object(forKey: SettingsViewModel.skillUpdateEnabledKey) as? Bool ?? false,
+            skillUpdateMode: userDefaults.string(forKey: SettingsViewModel.skillUpdateModeKey) ?? "check-only",
+            skillUpdateIntervalMinutes: userDefaults.object(forKey: SettingsViewModel.skillUpdateIntervalKey) as? Int ?? 60,
+            skillRouterEnabled: userDefaults.object(forKey: SettingsViewModel.skillRouterEnabledKey) as? Bool ?? false,
+            skillRouterName: userDefaults.string(forKey: SettingsViewModel.skillRouterNameKey) ?? "skillflow-router",
+            skillRouterBudget: userDefaults.object(forKey: SettingsViewModel.skillRouterBudgetKey) as? Int ?? 2048,
+            targetStrategyOverrides: userDefaults.dictionary(forKey: SettingsViewModel.targetStrategyOverridesKey) as? [String: String] ?? [:]
         )
     }
 
@@ -53,6 +60,13 @@ struct DesktopSettingsStore {
         userDefaults.set(state.themeAccentRawValue, forKey: SettingsViewModel.themeAccentKey)
         userDefaults.set(state.homeCardDensityRawValue, forKey: SettingsViewModel.homeCardDensityKey)
         userDefaults.set(state.menuCardDensityRawValue, forKey: SettingsViewModel.menuCardDensityKey)
+        userDefaults.set(state.skillUpdateEnabled, forKey: SettingsViewModel.skillUpdateEnabledKey)
+        userDefaults.set(state.skillUpdateMode, forKey: SettingsViewModel.skillUpdateModeKey)
+        userDefaults.set(state.skillUpdateIntervalMinutes, forKey: SettingsViewModel.skillUpdateIntervalKey)
+        userDefaults.set(state.skillRouterEnabled, forKey: SettingsViewModel.skillRouterEnabledKey)
+        userDefaults.set(state.skillRouterName, forKey: SettingsViewModel.skillRouterNameKey)
+        userDefaults.set(state.skillRouterBudget, forKey: SettingsViewModel.skillRouterBudgetKey)
+        userDefaults.set(state.targetStrategyOverrides, forKey: SettingsViewModel.targetStrategyOverridesKey)
         let encodedProjectScope = try? encoder.encode(state.selectedProjectScope)
         userDefaults.set(encodedProjectScope, forKey: SettingsViewModel.selectedProjectScopeKey)
         let encodedRecentProjectScopes = try? encoder.encode(state.recentProjectScopes)
@@ -62,6 +76,16 @@ struct DesktopSettingsStore {
         )
         let encodedCustomAgents = try? encoder.encode(state.customAgents)
         userDefaults.set(encodedCustomAgents, forKey: SettingsViewModel.customAgentsKey)
+    }
+
+    func saveProjectScopeState(
+        selectedProjectScope: ProjectScopeSelection,
+        recentProjectScopes: [RecentProjectScopeItem]
+    ) {
+        let encodedProjectScope = try? encoder.encode(selectedProjectScope)
+        userDefaults.set(encodedProjectScope, forKey: SettingsViewModel.selectedProjectScopeKey)
+        let encodedRecentProjectScopes = try? encoder.encode(recentProjectScopes)
+        userDefaults.set(encodedRecentProjectScopes, forKey: SettingsViewModel.recentProjectScopesKey)
     }
 
     private func loadSelectedProjectScope() -> ProjectScopeSelection {

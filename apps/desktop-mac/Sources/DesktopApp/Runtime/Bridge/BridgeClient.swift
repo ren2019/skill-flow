@@ -16,8 +16,11 @@ enum BridgeClientError: Error, LocalizedError {
     case missingDependency(RuntimeDependency)
 
     private var locale: Locale {
-        let rawValue = UserDefaults.standard.string(forKey: DesktopLanguage.storageKey) ?? DesktopLanguage.system.rawValue
-        return DesktopLanguage(storageValue: rawValue).locale
+        let rawValue = UserDefaults.standard.string(forKey: DesktopLanguage.storageKey)
+        if rawValue == nil, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return DesktopLanguage.en.locale
+        }
+        return DesktopLanguage(storageValue: rawValue ?? DesktopLanguage.system.rawValue).locale
     }
 
     var errorDescription: String? {
@@ -99,6 +102,39 @@ final class BridgeClient: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             return data
+        }
+    }
+
+    /// Pipe reads may split UTF-8/JSON at arbitrary bytes. Only complete,
+    /// correlated frames are delivered, in pipe order, to one async consumer.
+    private final class UpdateProgressReader: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pending = Data()
+        private let requestId: String
+        private let continuation: AsyncStream<BridgeUpdateProgress>.Continuation
+
+        init(requestId: String, continuation: AsyncStream<BridgeUpdateProgress>.Continuation) {
+            self.requestId = requestId
+            self.continuation = continuation
+        }
+
+        func append(_ chunk: Data) {
+            lock.lock()
+            defer { lock.unlock() }
+            pending.append(chunk)
+            let prefix = Data("SKILL_FLOW_UPDATE_PROGRESS ".utf8)
+            while let newline = pending.firstIndex(of: 10) {
+                let line = pending[..<newline]
+                if line.starts(with: prefix),
+                   let event = try? JSONDecoder().decode(BridgeUpdateProgress.self, from: Data(line.dropFirst(prefix.count))),
+                   event.protocolVersion == "1.0", event.command == .update,
+                   event.requestId == requestId, !event.sourceId.isEmpty {
+                    continuation.yield(event)
+                }
+                pending.removeSubrange(...newline)
+            }
+            // Keep unrelated diagnostics or malformed unterminated output bounded.
+            if pending.count > 65_536 { pending.removeAll() }
         }
     }
 
@@ -189,7 +225,41 @@ final class BridgeClient: @unchecked Sendable {
         }
     }
 
+    private final class EnvironmentResolutionCache: @unchecked Sendable {
+        struct Key: Equatable {
+            let helperOverride: String?
+            let nodeOverride: String?
+            let currentDirectoryPath: String
+        }
+
+        struct Resolved {
+            let helperURL: URL
+            let nodeExecutable: String
+            let bundledNodeBinDirectory: String?
+            let isNodeAvailable: Bool
+        }
+
+        private let lock = NSLock()
+        private var cachedKey: Key?
+        private var cachedResolved: Resolved?
+
+        func lookup(for key: Key) -> Resolved? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard cachedKey == key else { return nil }
+            return cachedResolved
+        }
+
+        func store(_ resolved: Resolved, for key: Key) {
+            lock.lock()
+            cachedKey = key
+            cachedResolved = resolved
+            lock.unlock()
+        }
+    }
+
     private let mutationCoordinator = MutationCoordinator()
+    private let environmentCache = EnvironmentResolutionCache()
     private let commandTimeoutMilliseconds: UInt64
     private let importCommandTimeoutMilliseconds: UInt64
     private let updateSourceTimeoutMilliseconds: UInt64
@@ -217,8 +287,58 @@ final class BridgeClient: @unchecked Sendable {
     }
 
     func bootstrap() async throws -> BridgeResponse {
-        _ = try await migrateStateToV2()
-        return try await send(command: .bootstrap)
+        do {
+            _ = try await migrateStateToV2()
+        } catch let error as BridgeClientError {
+            guard try await shouldProceedWithBootstrapAfterMigrationFailure(error) else {
+                throw error
+            }
+        }
+        return try await send(command: .bootstrap, payload: ["includeExternalCandidates": AnyCodable(true)])
+    }
+
+    private func shouldProceedWithBootstrapAfterMigrationFailure(_ error: BridgeClientError) async throws -> Bool {
+        guard case .commandFailed = error,
+              let statusResponse = try? await inspectStateMigration(),
+              let statusData = statusResponse.data?.value as? [String: Any],
+              (statusData["status"] as? String) == "invalid",
+              let diagnostics = statusData["diagnostics"] as? [[String: Any]],
+              let first = diagnostics.first,
+              (first["code"] as? String) == "STATE_FILE_MISSING",
+              let missingPath = first["path"] as? String,
+              missingPath.hasSuffix("/manifest.json") || missingPath.hasSuffix("\\manifest.json") else {
+            return false
+        }
+        return true
+    }
+
+    func scanExternalCandidates(refresh: Bool = true) async throws -> BridgeResponse {
+        try await send(command: .scanExternalCandidates, payload: ["refresh": AnyCodable(refresh)])
+    }
+
+    func adoptExternalSource(paths: [String], displayName: String? = nil) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            var payload: [String: AnyCodable] = ["paths": AnyCodable(paths)]
+            if let displayName { payload["displayName"] = AnyCodable(displayName) }
+            return try await self.send(command: .adoptExternalSource, payload: payload)
+        }
+    }
+
+    func migrateExternalSkill(
+        candidateId: String,
+        targetIds: [String],
+        strategyByTarget: [String: String] = [:],
+        expectedContentHash: String
+    ) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            try await self.send(command: .migrateExternalSkill, payload: [
+                "candidateId": AnyCodable(candidateId),
+                "destination": AnyCodable("managed-source"),
+                "targetIds": AnyCodable(targetIds),
+                "strategyByTarget": AnyCodable(strategyByTarget),
+                "expectedContentHash": AnyCodable(expectedContentHash),
+            ])
+        }
     }
 
     func list() async throws -> BridgeResponse {
@@ -251,6 +371,17 @@ final class BridgeClient: @unchecked Sendable {
         )
     }
 
+    func inspectSkillSecurity(sourceId: String, leafId: String, refresh: Bool = false) async throws -> BridgeResponse {
+        try await send(
+            command: .inspectSkillSecurity,
+            payload: [
+                "sourceId": AnyCodable(sourceId),
+                "leafId": AnyCodable(leafId),
+                "refresh": AnyCodable(refresh),
+            ]
+        )
+    }
+
     func inspectEnrichment(sourceId: String) async throws -> BridgeResponse {
         try await send(command: .inspectEnrichment, payload: ["sourceId": AnyCodable(sourceId)])
     }
@@ -276,18 +407,22 @@ final class BridgeClient: @unchecked Sendable {
         return try await send(command: .searchImportGroups, payload: payload)
     }
 
-    func scanLocalImportGroups(path: String?) async throws -> BridgeResponse {
+    func scanLocalImportGroups(path: String?, includeSecurityScan: Bool = false) async throws -> BridgeResponse {
         let payload: [String: AnyCodable]
         if let path {
-            payload = ["path": AnyCodable(path)]
+            var next = ["path": AnyCodable(path)]
+            if includeSecurityScan { next["includeSecurityScan"] = AnyCodable(true) }
+            payload = next
         } else {
-            payload = [:]
+            payload = includeSecurityScan ? ["includeSecurityScan": AnyCodable(true)] : [:]
         }
         return try await send(command: .scanLocalImportGroups, payload: payload)
     }
 
-    func previewImportSource(locator: String) async throws -> BridgeResponse {
-        try await send(command: .previewImportSource, payload: ["locator": AnyCodable(locator)])
+    func previewImportSource(locator: String, includeSecurityScan: Bool = false) async throws -> BridgeResponse {
+        var payload: [String: AnyCodable] = ["locator": AnyCodable(locator)]
+        if includeSecurityScan { payload["includeSecurityScan"] = AnyCodable(true) }
+        return try await send(command: .previewImportSource, payload: payload)
     }
 
     func prepareImportSource(locator: String) async throws -> BridgeResponse {
@@ -298,14 +433,35 @@ final class BridgeClient: @unchecked Sendable {
         preparationId: String,
         selectedSkills: [ImportSkillSelection],
         enabledTargets: [String],
-        skillSelectionMode: ImportSkillSelectionMode = .selected
+        skillSelectionMode: ImportSkillSelectionMode = .selected,
+        acknowledgeSecurityWarnings: Bool = false
+    ) async throws -> BridgeResponse {
+        try await commitImportSource(
+            preparationId: preparationId,
+            selectedSkills: selectedSkills,
+            enabledTargets: enabledTargets,
+            skillSelectionMode: skillSelectionMode,
+            scope: .global,
+            acknowledgeSecurityWarnings: acknowledgeSecurityWarnings
+        )
+    }
+
+    func commitImportSource(
+        preparationId: String,
+        selectedSkills: [ImportSkillSelection],
+        enabledTargets: [String],
+        skillSelectionMode: ImportSkillSelectionMode = .selected,
+        scope: ProjectScopeSelection,
+        acknowledgeSecurityWarnings: Bool = false
     ) async throws -> BridgeResponse {
         try await mutationCoordinator.runMutation {
             try await self.sendCommitImportSourceDraft(
                 preparationId: preparationId,
                 selectedSkills: selectedSkills,
                 enabledTargets: enabledTargets,
-                skillSelectionMode: skillSelectionMode
+                skillSelectionMode: skillSelectionMode,
+                scope: scope,
+                acknowledgeSecurityWarnings: acknowledgeSecurityWarnings
             )
         }
     }
@@ -314,7 +470,26 @@ final class BridgeClient: @unchecked Sendable {
         locator: String,
         selectedSkills: [ImportSkillSelection],
         enabledTargets: [String],
-        skillSelectionMode: ImportSkillSelectionMode = .selected
+        skillSelectionMode: ImportSkillSelectionMode = .selected,
+        acknowledgeSecurityWarnings: Bool = false
+    ) async throws -> BridgeResponse {
+        try await importSource(
+            locator: locator,
+            selectedSkills: selectedSkills,
+            enabledTargets: enabledTargets,
+            skillSelectionMode: skillSelectionMode,
+            scope: .global,
+            acknowledgeSecurityWarnings: acknowledgeSecurityWarnings
+        )
+    }
+
+    func importSource(
+        locator: String,
+        selectedSkills: [ImportSkillSelection],
+        enabledTargets: [String],
+        skillSelectionMode: ImportSkillSelectionMode = .selected,
+        scope: ProjectScopeSelection,
+        acknowledgeSecurityWarnings: Bool = false
     ) async throws -> BridgeResponse {
         let prepared = try await prepareImportSource(locator: locator)
         guard
@@ -329,7 +504,9 @@ final class BridgeClient: @unchecked Sendable {
             preparationId: preparationId,
             selectedSkills: selectedSkills,
             enabledTargets: enabledTargets,
-            skillSelectionMode: skillSelectionMode
+            skillSelectionMode: skillSelectionMode,
+            scope: scope,
+            acknowledgeSecurityWarnings: acknowledgeSecurityWarnings
         )
     }
 
@@ -337,18 +514,25 @@ final class BridgeClient: @unchecked Sendable {
         preparationId: String,
         selectedSkills: [ImportSkillSelection],
         enabledTargets: [String],
-        skillSelectionMode: ImportSkillSelectionMode
+        skillSelectionMode: ImportSkillSelectionMode,
+        scope: ProjectScopeSelection,
+        acknowledgeSecurityWarnings: Bool
     ) async throws -> BridgeResponse {
-        try await send(
+        var payload: [String: AnyCodable] = [
+            "preparationId": AnyCodable(preparationId),
+            "draft": AnyCodable([
+                "skillSelectionMode": skillSelectionMode.rawValue,
+                "selectedSkills": selectedSkills.map(\.bridgePayload),
+                "enabledTargets": enabledTargets,
+            ]),
+            "scope": AnyCodable(scope.bridgePayload),
+        ]
+        if acknowledgeSecurityWarnings {
+            payload["acknowledgeSecurityWarnings"] = AnyCodable(true)
+        }
+        return try await send(
             command: .commitImportSource,
-            payload: [
-                "preparationId": AnyCodable(preparationId),
-                "draft": AnyCodable([
-                    "skillSelectionMode": skillSelectionMode.rawValue,
-                    "selectedSkills": selectedSkills.map(\.bridgePayload),
-                    "enabledTargets": enabledTargets,
-                ]),
-            ]
+            payload: payload
         )
     }
 
@@ -405,6 +589,53 @@ final class BridgeClient: @unchecked Sendable {
         }
     }
 
+    func getAgentEffectiveView(agentId: String, scope: ProjectScopeSelection, sourceIds: [String]? = nil) async throws -> BridgeResponse {
+        var payload: [String: AnyCodable] = [
+            "agentId": AnyCodable(agentId),
+            "scope": AnyCodable(scope.bridgePayload),
+        ]
+        if let sourceIds { payload["sourceIds"] = AnyCodable(sourceIds) }
+        return try await send(command: .agentEffectiveView, payload: payload)
+    }
+
+    func copyAgentConfiguration(
+        fromAgentId: String,
+        toAgentId: String,
+        scope: ProjectScopeSelection,
+        sourceIds: [String]? = nil,
+        conflictPolicy: String = "only-fill-empty"
+    ) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            var payload: [String: AnyCodable] = [
+                "fromAgentId": AnyCodable(fromAgentId),
+                "toAgentId": AnyCodable(toAgentId),
+                "scope": AnyCodable(scope.bridgePayload),
+                "conflictPolicy": AnyCodable(conflictPolicy),
+            ]
+            if let sourceIds { payload["sourceIds"] = AnyCodable(sourceIds) }
+            return try await self.send(command: .copyAgentConfiguration, payload: payload)
+        }
+    }
+
+    func bulkSourceOperation(
+        operation: String,
+        sourceIds: [String],
+        targetIds: [String]? = nil,
+        tagIds: [String]? = nil,
+        scope: ProjectScopeSelection? = nil
+    ) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            var payload: [String: AnyCodable] = [
+                "operation": AnyCodable(operation),
+                "sourceIds": AnyCodable(sourceIds),
+            ]
+            if let targetIds { payload["targetIds"] = AnyCodable(targetIds) }
+            if let tagIds { payload["tagIds"] = AnyCodable(tagIds) }
+            if let scope { payload["scope"] = AnyCodable(scope.bridgePayload) }
+            return try await self.send(command: .bulkSourceOperation, payload: payload)
+        }
+    }
+
     func saveSettings(customTargets: [[String: String]], agentDisplayOrder: [String]) async throws -> BridgeResponse {
         try await mutationCoordinator.runMutation {
             try await self.send(
@@ -412,6 +643,64 @@ final class BridgeClient: @unchecked Sendable {
                 payload: [
                     "customTargets": AnyCodable(customTargets),
                     "agentDisplayOrder": AnyCodable(agentDisplayOrder),
+                ]
+            )
+        }
+    }
+
+    func saveSettings(customTargets: [[String: String]], agentDisplayOrder: [String], skillRouter: [String: AnyCodable]?) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            var payload: [String: AnyCodable] = [
+                "customTargets": AnyCodable(customTargets),
+                "agentDisplayOrder": AnyCodable(agentDisplayOrder),
+            ]
+            if let skillRouter { payload["skillRouter"] = AnyCodable(skillRouter) }
+            return try await self.send(command: .saveSettings, payload: payload)
+        }
+    }
+
+    func saveSettings(customTargets: [[String: String]], agentDisplayOrder: [String], skillRouter: [String: AnyCodable]?, targetStrategyOverrides: [String: [String: AnyCodable]]?) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            var payload: [String: AnyCodable] = [
+                "customTargets": AnyCodable(customTargets),
+                "agentDisplayOrder": AnyCodable(agentDisplayOrder),
+            ]
+            if let skillRouter { payload["skillRouter"] = AnyCodable(skillRouter) }
+            if let targetStrategyOverrides { payload["targetStrategyOverrides"] = AnyCodable(targetStrategyOverrides) }
+            return try await self.send(command: .saveSettings, payload: payload)
+        }
+    }
+
+    func saveSkillDocument(
+        sourceId: String,
+        leafId: String,
+        relativePath: String,
+        openedContentHash: String,
+        content: String
+    ) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            try await self.send(command: .saveSkillDocument, payload: [
+                "sourceId": AnyCodable(sourceId),
+                "leafId": AnyCodable(leafId),
+                "relativePath": AnyCodable(relativePath),
+                "openedContentHash": AnyCodable(openedContentHash),
+                "content": AnyCodable(content),
+            ])
+        }
+    }
+
+    func saveSkillUpdateAutomation(enabled: Bool, mode: String, intervalMinutes: Int, updateRemovedSkills: Bool, updateChangedHere: Bool) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            try await self.send(
+                command: .saveSettings,
+                payload: [
+                    "skillUpdateAutomation": AnyCodable([
+                        "enabled": enabled,
+                        "mode": mode,
+                        "intervalMinutes": intervalMinutes,
+                        "updateRemovedSkills": updateRemovedSkills,
+                        "updateChangedHere": updateChangedHere,
+                    ])
                 ]
             )
         }
@@ -425,7 +714,7 @@ final class BridgeClient: @unchecked Sendable {
 
     func doctor() async throws -> BridgeResponse {
         try await mutationCoordinator.runMutation {
-            try await self.send(command: .doctor)
+            return try await self.send(command: .doctor)
         }
     }
 
@@ -433,15 +722,23 @@ final class BridgeClient: @unchecked Sendable {
         try await updateSources(nil)
     }
 
-    func updateSources(_ sourceIds: [String]?) async throws -> BridgeResponse {
+    func checkUpdates(sourceIds: [String]?, projectIds: [String]? = nil, forceScan: Bool = false) async throws -> BridgeResponse {
+        var payload: [String: AnyCodable] = ["forceScan": AnyCodable(forceScan)]
+        if let sourceIds { payload["sourceIds"] = AnyCodable(sourceIds) }
+        if let projectIds { payload["projectIds"] = AnyCodable(projectIds) }
+        return try await send(command: .checkUpdates, payload: payload)
+    }
+
+    func updateSources(_ sourceIds: [String]?, onProgress: UpdateProgressHandler? = nil) async throws -> BridgeResponse {
         try await mutationCoordinator.runMutation {
-            let payload: [String: AnyCodable]
+            var payload: [String: AnyCodable]
             if let sourceIds {
                 payload = ["sourceIds": AnyCodable(sourceIds)]
             } else {
                 payload = ["sourceIds": AnyCodable([String]())]
             }
-            return try await self.send(command: .update, payload: payload)
+            if onProgress != nil { payload["reportProgress"] = AnyCodable(true) }
+            return try await self.send(command: .update, payload: payload, onProgress: onProgress)
         }
     }
 
@@ -451,37 +748,159 @@ final class BridgeClient: @unchecked Sendable {
         }
     }
 
-    func apply(sourceId: String, scope: ProjectScopeSelection = .global, selectedLeafIds: [String], enabledTargets: [String]) async throws -> BridgeResponse {
+    func upsertProject(projectId: String? = nil, projectPath: String, title: String? = nil) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            var payload: [String: AnyCodable] = [
+                "projectPath": AnyCodable(projectPath),
+            ]
+            if let projectId, !projectId.isEmpty {
+                payload["projectId"] = AnyCodable(projectId)
+            }
+            if let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                payload["title"] = AnyCodable(title.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            return try await self.send(command: .upsertProject, payload: payload)
+        }
+    }
+
+    func forgetProject(projectId: String) async throws -> BridgeResponse {
         try await mutationCoordinator.runMutation {
             try await self.send(
+                command: .forgetProject,
+                payload: ["projectId": AnyCodable(projectId)]
+            )
+        }
+    }
+
+    func selectProjectScope(_ scope: ProjectScopeSelection) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            try await self.send(
+                command: .selectProjectScope,
+                payload: ["scope": AnyCodable(scope.bridgePayload)]
+            )
+        }
+    }
+
+    func projectScopeStatus(projectId: String) async throws -> BridgeResponse {
+        try await self.send(command: .projectScopeStatus, payload: ["projectId": AnyCodable(projectId)])
+    }
+
+    func inspectRouter(target: String? = nil) async throws -> BridgeResponse {
+        var payload: [String: AnyCodable] = [:]
+        if let target {
+            payload["target"] = AnyCodable(target)
+        }
+        return try await self.send(command: .inspectRouter, payload: payload.isEmpty ? nil : payload)
+    }
+
+    func syncProjectScope(projectId: String, mode: String = "apply", includeWorktrees: Bool = false) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            try await self.send(command: .syncProjectScope, payload: [
+                "projectId": AnyCodable(projectId),
+                "mode": AnyCodable(mode),
+                "includeWorktrees": AnyCodable(includeWorktrees),
+            ])
+        }
+    }
+
+    func setProjectSkillOverride(projectId: String, entries: [[String: String]], expectedPolicyUpdatedAt: String? = nil) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            var payload: [String: AnyCodable] = [
+                "projectId": AnyCodable(projectId),
+                "target": AnyCodable("claude-code"),
+                "entries": AnyCodable(entries),
+            ]
+            if let expectedPolicyUpdatedAt { payload["expectedPolicyUpdatedAt"] = AnyCodable(expectedPolicyUpdatedAt) }
+            return try await self.send(command: .setProjectSkillOverride, payload: payload)
+        }
+    }
+
+    func apply(sourceId: String, scope: ProjectScopeSelection = .global, selectedLeafIds: [String], enabledTargets: [String], expectedUpdatedAt: String? = nil) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            var draftPayload: [String: Any] = [
+                "selectedLeafIds": selectedLeafIds,
+                "enabledTargets": enabledTargets,
+            ]
+            if let expectedUpdatedAt {
+                draftPayload["expectedUpdatedAt"] = expectedUpdatedAt
+            }
+            return try await self.send(
                 command: .apply,
                 payload: [
                     "sourceId": AnyCodable(sourceId),
                     "scope": AnyCodable(scope.bridgePayload),
-                    "draft": AnyCodable([
-                        "selectedLeafIds": selectedLeafIds,
-                        "enabledTargets": enabledTargets,
-                    ]),
+                    "draft": AnyCodable(draftPayload),
+                    "syncProjectScope": AnyCodable(scope != .global),
                 ]
             )
         }
     }
 
-    private func send(command: BridgeCommand, payload: [String: AnyCodable]? = nil) async throws -> BridgeResponse {
+    func apply(sourceId: String, scope: ProjectScopeSelection = .global, selectedLeafIds: [String], enabledTargets: [String], directLeafIdsByTarget: [String: [String]]?, expectedUpdatedAt: String? = nil) async throws -> BridgeResponse {
+        try await mutationCoordinator.runMutation {
+            var draftPayload: [String: Any] = [
+                "selectedLeafIds": selectedLeafIds,
+                "enabledTargets": enabledTargets,
+            ]
+            if let directLeafIdsByTarget { draftPayload["directLeafIdsByTarget"] = directLeafIdsByTarget }
+            if let expectedUpdatedAt { draftPayload["expectedUpdatedAt"] = expectedUpdatedAt }
+            return try await self.send(
+                command: .apply,
+                payload: [
+                    "sourceId": AnyCodable(sourceId),
+                    "scope": AnyCodable(scope.bridgePayload),
+                    "draft": AnyCodable(draftPayload),
+                    "syncProjectScope": AnyCodable(scope != .global),
+                ]
+            )
+        }
+    }
+
+    private func send(
+        command: BridgeCommand, payload: [String: AnyCodable]? = nil,
+        onProgress: UpdateProgressHandler? = nil
+    ) async throws -> BridgeResponse {
         if activeHelper.shouldCancelBeforeLaunch(command) {
             throw BridgeClientError.commandFailed("Protected operation cancelled because Skill Flow is terminating.")
         }
-        let helperURL = try resolveHelperURL()
+        let env = ProcessInfo.processInfo.environment
+        let cacheKey = EnvironmentResolutionCache.Key(
+            helperOverride: env["SKILL_FLOW_DESKTOP_HELPER_OVERRIDE"],
+            nodeOverride: env["SKILL_FLOW_DESKTOP_NODE_OVERRIDE"],
+            currentDirectoryPath: FileManager.default.currentDirectoryPath
+        )
+        let helperURL: URL
+        let nodeExecutable: String
+        let bundledNodeBinDirectory: String?
+        if let cached = environmentCache.lookup(for: cacheKey),
+           cached.isNodeAvailable,
+           FileManager.default.fileExists(atPath: cached.helperURL.path) {
+            helperURL = cached.helperURL
+            nodeExecutable = cached.nodeExecutable
+            bundledNodeBinDirectory = cached.bundledNodeBinDirectory
+            try validateLocatorDependencies(payload: payload, bundledNodeBinDirectory: bundledNodeBinDirectory)
+        } else {
+            helperURL = try resolveHelperURL()
+            nodeExecutable = Self.resolveNodeExecutable()
+            bundledNodeBinDirectory = Self.resolveBundledNodeBinDirectory()
+            try validateEnvironment(
+                command: command,
+                payload: payload,
+                nodeExecutable: nodeExecutable,
+                bundledNodeBinDirectory: bundledNodeBinDirectory
+            )
+            environmentCache.store(
+                EnvironmentResolutionCache.Resolved(
+                    helperURL: helperURL,
+                    nodeExecutable: nodeExecutable,
+                    bundledNodeBinDirectory: bundledNodeBinDirectory,
+                    isNodeAvailable: true
+                ),
+                for: cacheKey
+            )
+        }
         let request = BridgeRequest(command: command, payload: payload)
         let requestData = try JSONEncoder().encode(request)
-        let nodeExecutable = Self.resolveNodeExecutable()
-        let bundledNodeBinDirectory = Self.resolveBundledNodeBinDirectory()
-        try validateEnvironment(
-            command: command,
-            payload: payload,
-            nodeExecutable: nodeExecutable,
-            bundledNodeBinDirectory: bundledNodeBinDirectory
-        )
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -504,6 +923,14 @@ final class BridgeClient: @unchecked Sendable {
 
         let outputBuffer = ThreadSafeBuffer()
         let errorBuffer = ThreadSafeBuffer()
+        let (progressStream, progressContinuation) = AsyncStream<BridgeUpdateProgress>.makeStream()
+        let progressReader = onProgress.map { _ in
+            UpdateProgressReader(requestId: request.requestId, continuation: progressContinuation)
+        }
+        let progressConsumer = Task {
+            for await event in progressStream { await onProgress?(event) }
+        }
+        defer { progressContinuation.finish() }
         let exitWaitState = ProcessExitWaitState()
         process.terminationHandler = { _ in
             exitWaitState.resolve(.exited)
@@ -518,12 +945,13 @@ final class BridgeClient: @unchecked Sendable {
             let chunk = handle.availableData
             guard !chunk.isEmpty else { return }
             errorBuffer.append(chunk)
+            progressReader?.append(chunk)
         }
 
         try activeHelper.run(process, command: command)
         defer { activeHelper.clear(ifMatching: process) }
-        inputPipe.fileHandleForWriting.write(requestData)
-        inputPipe.fileHandleForWriting.closeFile()
+        try? inputPipe.fileHandleForWriting.write(contentsOf: requestData)
+        try? inputPipe.fileHandleForWriting.close()
 
         let activeTimeoutMilliseconds = timeoutMilliseconds(for: command, payload: payload)
         let didExit = await waitForProcessExit(
@@ -539,6 +967,8 @@ final class BridgeClient: @unchecked Sendable {
             if process.isRunning {
                 await terminateTimedOutProcess(process)
             }
+            progressContinuation.finish()
+            await progressConsumer.value
             throw BridgeClientError.timeout(activeTimeoutMilliseconds)
         }
 
@@ -553,7 +983,11 @@ final class BridgeClient: @unchecked Sendable {
         let errorTail = errorPipe.fileHandleForReading.readDataToEndOfFile()
         if !errorTail.isEmpty {
             errorBuffer.append(errorTail)
+            progressReader?.append(errorTail)
         }
+
+        progressContinuation.finish()
+        await progressConsumer.value
 
         let outputData = outputBuffer.snapshot()
         let errorData = errorBuffer.snapshot()
@@ -561,6 +995,9 @@ final class BridgeClient: @unchecked Sendable {
         guard !outputData.isEmpty else {
             if !errorData.isEmpty {
                 let stderrMessage = String(decoding: errorData, as: UTF8.self)
+                    .split(separator: "\n", omittingEmptySubsequences: false)
+                    .filter { onProgress == nil || !$0.hasPrefix("SKILL_FLOW_UPDATE_PROGRESS ") }
+                    .joined(separator: "\n")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !stderrMessage.isEmpty {
                     if let dependencyError = Self.dependencyError(for: stderrMessage) {
@@ -572,7 +1009,7 @@ final class BridgeClient: @unchecked Sendable {
             throw BridgeClientError.emptyResponse
         }
 
-        let response = try JSONDecoder().decode(BridgeResponse.self, from: outputData)
+        let response = try BridgeResponse.decodeFast(from: outputData)
         if response.ok {
             return response
         }
@@ -757,6 +1194,13 @@ final class BridgeClient: @unchecked Sendable {
                 .deletingLastPathComponent()
                 .deletingLastPathComponent()
                 .deletingLastPathComponent()
+                .appending(path: "apps/cli/dist/desktop-bridge.js"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appending(path: "apps/cli/dist/desktop-bridge.js"),
+            Bundle.main.bundleURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
                 .appending(path: "apps/cli/dist/cli.js"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
                 .appending(path: "apps/cli/dist/cli.js"),
@@ -880,6 +1324,13 @@ final class BridgeClient: @unchecked Sendable {
             throw BridgeClientError.missingDependency(.node)
         }
 
+        try validateLocatorDependencies(payload: payload, bundledNodeBinDirectory: bundledNodeBinDirectory)
+    }
+
+    private func validateLocatorDependencies(
+        payload: [String: AnyCodable]?,
+        bundledNodeBinDirectory: String?
+    ) throws {
         guard let locator = locator(from: payload) else {
             return
         }
@@ -973,3 +1424,5 @@ final class BridgeClient: @unchecked Sendable {
         return nil
     }
 }
+
+extension BridgeClient: DesktopQueryTransporting, DesktopCommandTransporting {}

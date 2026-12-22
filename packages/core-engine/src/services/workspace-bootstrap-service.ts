@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import crypto from "node:crypto";
 import path from "node:path";
 import type {
   DeploymentTargetName,
@@ -26,6 +27,7 @@ export type BootstrapEvent = {
 };
 
 export type DetectedExternalSkill = {
+  candidateId: string;
   path: string;
   displayName: string;
   sourceId: string;
@@ -36,9 +38,21 @@ export type DetectedExternalSkill = {
     rootPath: string;
     targetPath: string;
   }>;
+  sharedRoots: Array<{
+    path: string;
+    targetIds: DeploymentTargetName[];
+    inherited: true;
+  }>;
+  suggestedTargetIds: DeploymentTargetName[];
 };
 
-export type LocalSkillScanResult = DetectedExternalSkill & {
+export type LocalSkillScanResult = Omit<DetectedExternalSkill, "observedTargets"> & {
+  observedTargets: Array<{
+    target: DeploymentTargetName;
+    rootPath: string;
+    targetPath: string;
+    rootKind: "write" | "compatibility" | "shared";
+  }>;
   title: string;
   description: string;
 };
@@ -70,6 +84,7 @@ export class WorkspaceBootstrapService {
     const managedTargetPaths = new Set(
       activeProjections(lockFile).map((deployment) => path.resolve(deployment.targetPath)),
     );
+    const managedContentHashes = collectManagedContentHashes(lockFile);
     const grouped = new Map<
       string,
       {
@@ -81,9 +96,18 @@ export class WorkspaceBootstrapService {
           target: DeploymentTargetName;
           rootPath: string;
           targetPath: string;
+          rootKind: "write" | "compatibility" | "shared";
         }>;
       }
     >();
+    const rootTargets = new Map<string, Set<DeploymentTargetName>>();
+    for (const target of TARGET_ORDER) {
+      for (const root of getTargetScanRoots(target).map((item) => path.resolve(item))) {
+        const targets = rootTargets.get(root) ?? new Set<DeploymentTargetName>();
+        targets.add(target);
+        rootTargets.set(root, targets);
+      }
+    }
 
     onEvent?.({
       phase: "scan-external-roots",
@@ -113,6 +137,10 @@ export class WorkspaceBootstrapService {
             continue;
           }
 
+          if (isRelocatedExternalBackup(root, entry.name, managedTargetPaths)) {
+            continue;
+          }
+
           const resolvedPath = await fs.realpath(skillDir).catch(() => path.resolve(skillDir));
           if (this.isUnderSkillFlowStore(resolvedPath)) {
             continue;
@@ -125,7 +153,10 @@ export class WorkspaceBootstrapService {
             continue;
           }
 
-          const contentHash = await hashDirectory(resolvedPath);
+          const contentHash = await hashDirectory(resolvedPath, { symlinkPolicy: "preserve-safe" });
+          if (managedContentHashes.has(contentHash)) {
+            continue;
+          }
           const groupKey = `${resolvedPath}\n${contentHash}`;
           const current = grouped.get(groupKey);
           if (current) {
@@ -134,6 +165,7 @@ export class WorkspaceBootstrapService {
               target,
               rootPath: root,
               targetPath: skillDir,
+              rootKind: classifyRootKind(target, root, rootTargets),
             });
             continue;
           }
@@ -147,6 +179,7 @@ export class WorkspaceBootstrapService {
               target,
               rootPath: root,
               targetPath: skillDir,
+              rootKind: classifyRootKind(target, root, rootTargets),
             }],
           });
         }
@@ -160,13 +193,33 @@ export class WorkspaceBootstrapService {
       const baseId = deriveSourceId(item.path);
       const sourceId = this.allocateSourceId(baseId, item.targets, takenSourceIds);
       takenSourceIds.add(sourceId);
+      const sharedRoots = [...new Set(
+        item.observedTargets
+          .filter((observed) => observed.rootKind === "shared")
+          .map((observed) => observed.rootPath),
+      )].map((sharedRoot) => ({
+        path: sharedRoot,
+        targetIds: [...(rootTargets.get(sharedRoot) ?? [])],
+        inherited: true as const,
+      }));
+      const candidateId = `candidate:${crypto
+        .createHash("sha256")
+        .update(`${item.path}\n${item.hash}`, "utf8")
+        .digest("hex")}`;
       results.push({
+        candidateId,
         path: item.path,
         displayName: item.displayName,
         sourceId,
         contentHash: item.hash,
         importedFromTargets: TARGET_ORDER.filter((target) => item.targets.has(target)),
-        observedTargets: [...item.observedTargets],
+        observedTargets: item.observedTargets.map(({ target, rootPath, targetPath }) => ({
+          target,
+          rootPath,
+          targetPath,
+        })),
+        sharedRoots,
+        suggestedTargetIds: TARGET_ORDER.filter((target) => item.targets.has(target)),
       });
     }
 
@@ -180,6 +233,7 @@ export class WorkspaceBootstrapService {
   ): Promise<LocalSkillScanResult[]> {
     const detected = await this.detectUnmanagedExternalSkills(manifest, lockFile, onEvent);
     const enriched: LocalSkillScanResult[] = [];
+    const rootTargets = buildRootTargets();
 
     for (const item of detected) {
       const metadata = await this.readSkillMetadata(
@@ -188,6 +242,10 @@ export class WorkspaceBootstrapService {
       );
       enriched.push({
         ...item,
+        observedTargets: item.observedTargets.map((observed) => ({
+          ...observed,
+          rootKind: classifyRootKind(observed.target, observed.rootPath, rootTargets),
+        })),
         title: metadata.title,
         description: metadata.description,
       });
@@ -243,6 +301,18 @@ export class WorkspaceBootstrapService {
   }
 }
 
+function buildRootTargets(): Map<string, Set<DeploymentTargetName>> {
+  const rootTargets = new Map<string, Set<DeploymentTargetName>>();
+  for (const target of TARGET_ORDER) {
+    for (const root of getTargetScanRoots(target).map((item) => path.resolve(item))) {
+      const targets = rootTargets.get(root) ?? new Set<DeploymentTargetName>();
+      targets.add(target);
+      rootTargets.set(root, targets);
+    }
+  }
+  return rootTargets;
+}
+
 function sourceLocks(lockFile: LockFile): Array<{ sourceId: string; localPath: string }> {
   return Object.values(lockFile.sources).map((source) => ({
     sourceId: source.sourceId,
@@ -252,4 +322,45 @@ function sourceLocks(lockFile: LockFile): Array<{ sourceId: string; localPath: s
 
 function activeProjections(lockFile: LockFile): ProjectionRecord[] {
   return lockFile.projections.filter((projection) => projection.status === "active");
+}
+
+function collectManagedContentHashes(lockFile: LockFile): Set<string> {
+  const hashes = new Set<string>();
+  for (const source of Object.values(lockFile.sources)) {
+    if (source.contentHash) {
+      hashes.add(source.contentHash);
+    }
+  }
+  for (const leaf of Object.values(lockFile.leafInventory ?? {})) {
+    if (leaf.contentHash) {
+      hashes.add(leaf.contentHash);
+    }
+  }
+  return hashes;
+}
+
+function isRelocatedExternalBackup(
+  root: string,
+  entryName: string,
+  managedTargetPaths: ReadonlySet<string>,
+): boolean {
+  const match = /^(.+)-external(?:-\d+)?$/.exec(entryName);
+  if (!match?.[1]) {
+    return false;
+  }
+  return managedTargetPaths.has(path.resolve(path.join(root, match[1])));
+}
+
+function classifyRootKind(
+  target: DeploymentTargetName,
+  root: string,
+  rootTargets: ReadonlyMap<string, Set<DeploymentTargetName>>,
+): "write" | "compatibility" | "shared" {
+  if ((rootTargets.get(root)?.size ?? 0) > 1) {
+    return "shared";
+  }
+  const definition = TARGET_DEFINITIONS[target];
+  return definition.compatReadRootCandidates.map((item) => path.resolve(item)).includes(root)
+    ? "compatibility"
+    : "write";
 }

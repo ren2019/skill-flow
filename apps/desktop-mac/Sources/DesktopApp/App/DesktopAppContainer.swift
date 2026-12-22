@@ -11,6 +11,7 @@ final class DesktopAppContainer {
 
     let runtime: DesktopRuntime
     let mainViewModel: MainViewModel
+    let updater: DesktopAppUpdater
     let settingsViewModel: SettingsViewModel
     let groupTagController: GroupTagController
     let menuBarScreenState: MenuBarScreenState
@@ -26,21 +27,43 @@ final class DesktopAppContainer {
         queryFacade: (any DesktopQueryTransporting)? = nil,
         commandFacade: (any DesktopCommandTransporting)? = nil
     ) {
-        let resolvedQueryFacade = queryFacade ?? DesktopBridgeQueryFacade(bridgeClient: bridgeClient)
-        let resolvedCommandFacade = commandFacade ?? DesktopBridgeCommandFacade(bridgeClient: bridgeClient)
+        let resolvedQueryFacade = queryFacade ?? bridgeClient
+        let resolvedCommandFacade = commandFacade ?? bridgeClient
         let mutationCoordinator = DesktopMutationCoordinator(commandFacade: resolvedCommandFacade)
         let resolvedRuntime = runtime ?? DesktopRuntime(dependencies: .live(query: resolvedQueryFacade))
         let groupTagStore = DesktopGroupTagStore()
         resolvedRuntime.state.groupTags.tagCollection = groupTagStore.loadTagCollection()
 
         self.runtime = resolvedRuntime
-        self.mainViewModel = MainViewModel(
+        let mainViewModel = MainViewModel(
             bridgeClient: bridgeClient,
             queryFacade: resolvedQueryFacade,
             commandFacade: resolvedCommandFacade,
-            mutationCoordinator: mutationCoordinator
+            mutationCoordinator: mutationCoordinator,
+            externalStateWatcher: AuthorityStateWatcher()
         )
-        self.settingsViewModel = SettingsViewModel(state: resolvedRuntime.state, commandFacade: resolvedCommandFacade)
+        self.mainViewModel = mainViewModel
+        let bundleURL = Bundle.main.bundleURL
+        let updater = DesktopAppUpdater(
+            currentVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
+            releaseFeed: GitHubReleaseFeedAdapter(),
+            archiveDownloader: ResumableURLSessionDownloadAdapter(),
+            bundlePlatform: MacOSBundlePlatformAdapter(currentBundleURL: bundleURL),
+            store: UserDefaultsUpdateStoreAdapter(),
+            currentBundleURL: bundleURL,
+            isProtectedOperationActive: { [weak mainViewModel] in
+                mainViewModel?.hasActiveProtectedOperation ?? false
+            }
+        )
+        self.updater = updater
+        mainViewModel.onProtectedOperationStateChanged = { [weak updater] in
+            updater?.notifyProtectedOperationStateChanged()
+        }
+        self.settingsViewModel = SettingsViewModel(
+            state: resolvedRuntime.state,
+            commandFacade: resolvedCommandFacade,
+            updater: updater
+        )
         self.groupTagController = GroupTagController(
             state: resolvedRuntime.state,
             store: groupTagStore,
@@ -100,6 +123,25 @@ final class DesktopAppContainer {
                     expectedCurrentEnabled: expectedCurrentEnabled
                 )
             },
+            retryConfiguration: { [weak mainViewModel] sourceId in
+                mainViewModel?.retryConfiguration(sourceId: sourceId)
+            },
+            securityScanProvider: { [weak mainViewModel] sourceId, leafId, refresh in
+                await mainViewModel?.inspectSkillSecurity(sourceId: sourceId, leafId: leafId, refresh: refresh)
+                    ?? .unavailable
+            },
+            saveSkillDocument: { sourceId, leafId, relativePath, openedContentHash, content in
+                try await resolvedCommandFacade.saveSkillDocument(
+                    sourceId: sourceId,
+                    leafId: leafId,
+                    relativePath: relativePath,
+                    openedContentHash: openedContentHash,
+                    content: content
+                )
+            },
+            onPrivateNoteChanged: { [weak mainViewModel] in
+                mainViewModel?.reloadPrivateNotes()
+            },
             onRenameGroup: { [weak mainViewModel] sourceId, title, originalDisplayName in
                 mainViewModel?.pendingDetailRename = PendingDetailRename(
                     sourceId: sourceId,
@@ -156,6 +198,9 @@ final class DesktopAppContainer {
                 bridgeClient?.enterRecoveryRequiredState()
             }
         )
+        updater.isTerminationBusy = { [weak terminationCoordinator = self.terminationCoordinator] in
+            (terminationCoordinator?.phase ?? .idle) != .idle
+        }
         self.navigation = RouteNavigation(
             showHome: { [weak state = resolvedRuntime.state] in
                 state?.view.currentRoute = .home

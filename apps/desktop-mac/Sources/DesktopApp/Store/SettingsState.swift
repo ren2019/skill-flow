@@ -21,6 +21,14 @@ struct RecentProjectScopeItem: Codable, Equatable {
     var lastActivityAt: String
     var projectPath: String? = nil
     var tools: [String]
+    var pathStatus: String? = nil
+
+    var isAvailable: Bool {
+        guard let pathStatus else {
+            return true
+        }
+        return pathStatus == "usable"
+    }
 }
 
 struct SettingsState: Equatable {
@@ -36,4 +44,11 @@ struct SettingsState: Equatable {
     var recentProjectScopes: [RecentProjectScopeItem] = []
     var agentDisplayPreferences: [AgentDisplayPreference] = []
     var customAgents: [CustomAgentDefinition] = []
+    var skillUpdateEnabled: Bool = false
+    var skillUpdateMode: String = "check-only"
+    var skillUpdateIntervalMinutes: Int = 60
+    var skillRouterEnabled: Bool = false
+    var skillRouterName: String = "skillflow-router"
+    var skillRouterBudget: Int = 2048
+    var targetStrategyOverrides: [String: String] = [:]
 }

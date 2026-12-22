@@ -24,6 +24,8 @@ import { createDefaultUsagePolicyAgents } from "./usage/agent-usage-policies.js"
 import { scanJsonlSessionRoots } from "./usage/jsonl-session-scanner.js";
 import {
   extractExplicitSkillCommands,
+  collectPotentialToolCallBlocks,
+  collectTextValues,
   extractRawSkillFromToolCall,
   findField,
   findStringField,
@@ -233,9 +235,9 @@ export class ClaudeCodeUsageCollector implements UsageCollector {
       parserRevision: this.parserRevision,
       roots: this.roots,
       createInitialState: () => undefined,
-      parseRecord: ({ value, filePath, lineIndex, state }) => ({
+      parseRecord: ({ value, filePath, lineIndex, state, fallbackTimestamp }) => ({
         state,
-        observations: extractClaudeSkillUses(value, filePath, lineIndex),
+        observations: extractClaudeSkillUses(value, filePath, lineIndex, fallbackTimestamp),
       }),
     }, input);
   }
@@ -275,13 +277,9 @@ export class CodexUsageCollector implements UsageCollector {
 
 function defaultCodexUsageRoots(): string[] {
   const override = process.env.SKILL_FLOW_USAGE_CODEX_SESSIONS_ROOT?.trim();
-  if (override) {
-    return [override];
-  }
+  if (override) return [override];
   const codexHome = process.env.CODEX_HOME?.trim();
-  if (codexHome) {
-    return [path.join(codexHome, "sessions"), path.join(codexHome, "archived_sessions")];
-  }
+  if (codexHome) return [path.join(codexHome, "sessions"), path.join(codexHome, "archived_sessions")];
   return [path.join(os.homedir(), ".codex", "sessions"), path.join(os.homedir(), ".codex", "archived_sessions")];
 }
 

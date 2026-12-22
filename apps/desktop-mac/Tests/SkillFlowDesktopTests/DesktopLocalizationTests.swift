@@ -18,13 +18,9 @@ final class DesktopLocalizationTests: XCTestCase {
     ]
 
     private func loadRecommendations() -> [ImportRecommendationEntry] {
-        let configurationURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/DesktopApp/Resources/ImportRecommendations/recommendations.json")
-        let data = try! Data(contentsOf: configurationURL)
-        return try! JSONDecoder().decode([ImportRecommendationEntry].self, from: data)
+        let recommendations = ImportRecommendationLoader.load()
+        XCTAssertFalse(recommendations.isEmpty)
+        return recommendations
     }
 
     private func loadDesktopLocalizedStrings(localeIdentifier: String) throws -> [String: String] {
@@ -124,6 +120,9 @@ final class DesktopLocalizationTests: XCTestCase {
         XCTAssertEqual(L10n.string("project_scope.global", locale: Locale(identifier: "en")), "Global")
         XCTAssertEqual(L10n.string("project_scope.global", locale: Locale(identifier: "zh-Hans")), "全局")
         XCTAssertEqual(L10n.string("project_scope.global", locale: Locale(identifier: "ja")), "グローバル")
+        XCTAssertEqual(L10n.string("project_scope.unavailable_section", locale: Locale(identifier: "en")), "Unavailable Projects")
+        XCTAssertEqual(L10n.string("project_scope.unavailable_section", locale: Locale(identifier: "zh-Hans")), "不可用项目")
+        XCTAssertEqual(L10n.string("project_scope.unavailable_section", locale: Locale(identifier: "ja")), "利用できないプロジェクト")
     }
 
     func testL10nFallsBackToEnglishBundleWhenKeyMissingInSelectedLocale() {
@@ -516,6 +515,129 @@ final class DesktopLocalizationTests: XCTestCase {
 
             let subtitleValue = L10n.string("import.card.meta.local_scan_sources", locale: locale, arguments: [2])
             XCTAssertTrue(subtitleValue.contains("2"), "Missing local scan subtitle count in \(locale.identifier)")
+        }
+    }
+
+    func testUpdateActionAndProgressKeysExistInAllSupportedLocales() {
+        let requiredKeys = [
+            "settings.action.download_update",
+            "settings.action.download_in_background",
+            "settings.action.restart_update",
+            "settings.action.retry_check",
+            "settings.action.retry_download",
+            "settings.action.retry_install",
+            "settings.action.view_update_details",
+            "settings.row.check_updates.description.download_failed",
+            "settings.row.check_updates.description.install_failed",
+            "settings.update.progress",
+        ]
+        for locale in supportedLocales {
+            for key in requiredKeys {
+                let value = L10n.string(key, locale: locale, arguments: ["50%", "1 MB", "2 MB", "3 MB"])
+                XCTAssertNotEqual(value, key, "Missing localization for \(key) in \(locale.identifier)")
+                XCTAssertFalse(value.isEmpty, "Empty localization for \(key) in \(locale.identifier)")
+            }
+        }
+    }
+
+    func testUpdaterPhaseKeysExistInAllSupportedLocales() {
+        let requiredKeys = [
+            "settings.row.update_mode.title",
+            "settings.row.update_mode.description.manual",
+            "settings.row.update_mode.description.check_and_notify",
+            "settings.row.update_mode.description.check_and_download",
+            "settings.option.update_mode.manual",
+            "settings.option.update_mode.check_and_notify",
+            "settings.option.update_mode.check_and_download",
+            "settings.update.checked_just_now",
+            "settings.update.badge_hidden",
+            "settings.action.show_again",
+            "settings.action.hide_for_72_hours",
+            "settings.action.cancel_waiting",
+            "settings.action.restart_when_finished",
+            "settings.action.restart_now",
+            "settings.row.check_updates.description.source_build",
+            "settings.update.installability.requires_admin",
+            "settings.update.installability.manual_only.translocated",
+            "settings.update.installability.manual_only.readOnlyVolume",
+            "settings.update.installability.manual_only.missingArchive",
+            "settings.update.waiting_for_idle",
+            "settings.update.progress.short",
+            "settings.update.progress.reconnecting",
+            "settings.update.stage.checksum",
+            "settings.update.stage.unpacking",
+            "settings.update.stage.signature",
+            "settings.update.release_notes.loading",
+            "settings.update.release_notes.unavailable",
+            "settings.update.release_notes.title",
+        ]
+
+        for locale in supportedLocales {
+            for key in requiredKeys {
+                let value = L10n.string(key, locale: locale)
+                XCTAssertNotEqual(value, key, "Missing updater localization for (key) in (locale.identifier)")
+                XCTAssertFalse(value.isEmpty, "Empty updater localization for (key) in (locale.identifier)")
+            }
+        }
+    }
+
+    func testL10nFormatSafelyCoercesMismatchedArgumentsWithoutCrashing() {
+        let locale = Locale(identifier: "en")
+        XCTAssertEqual(
+            L10n.formatSafely("%@ · %@ of %@", locale: locale, arguments: [1, "1 MB", "50 MB"]),
+            "1 · 1 MB of 50 MB"
+        )
+        XCTAssertEqual(
+            L10n.formatSafely("Attempt %lld of %lld", locale: locale, arguments: ["2", 5]),
+            "Attempt 2 of 5"
+        )
+        XCTAssertEqual(
+            L10n.formatSafely("%@ / %@", locale: locale, arguments: ["only-one"]),
+            "only-one / "
+        )
+        XCTAssertEqual(
+            L10n.formatSafely("%*d", locale: locale, arguments: [4, 7]),
+            "   7"
+        )
+        XCTAssertEqual(
+            L10n.formatSafely("%.*f", locale: locale, arguments: [2, 3.14159]),
+            "3.14"
+        )
+        // Unsafe raw C pointer specifiers must bail out safely without calling String(format:).
+        XCTAssertEqual(
+            L10n.formatSafely("raw %s ptr %p", locale: locale, arguments: ["safe", 42]),
+            "raw %s ptr %p"
+        )
+    }
+
+    func testAllLocalizableTablesShareKeysAndFormatSpecifiers() throws {
+        let tables: [String: [String: String]] = try Dictionary(uniqueKeysWithValues: ["en", "zh-Hans", "ja"].map { code in
+            let url = try XCTUnwrap(
+                DesktopResourceLocator.runtimeResourceBundle()?.url(forResource: "Localizable", withExtension: "strings", subdirectory: "\(code).lproj")
+            )
+            let raw = try XCTUnwrap(NSDictionary(contentsOf: url) as? [String: String])
+            let filtered = raw.filter { !$0.key.hasPrefix("test.") }
+            return (code, filtered)
+        })
+
+        let enTable = try XCTUnwrap(tables["en"])
+        for localeCode in ["zh-Hans", "ja"] {
+            let table = try XCTUnwrap(tables[localeCode])
+            let missing = Set(enTable.keys).subtracting(table.keys).sorted()
+            let extra = Set(table.keys).subtracting(enTable.keys).sorted()
+            XCTAssertEqual(missing, [], "Missing keys in \(localeCode): \(missing)")
+            XCTAssertEqual(extra, [], "Unexpected extra keys in \(localeCode): \(extra)")
+
+            for (key, enValue) in enTable {
+                guard let localizedValue = table[key] else { continue }
+                let enKinds = L10n.parseFormatSpecifiers(in: enValue)
+                    .sorted { $0.argumentIndex < $1.argumentIndex }
+                    .map(\.kind)
+                let locKinds = L10n.parseFormatSpecifiers(in: localizedValue)
+                    .sorted { $0.argumentIndex < $1.argumentIndex }
+                    .map(\.kind)
+                XCTAssertEqual(enKinds, locKinds, "Format specifier mismatch for \(key) in \(localeCode): en=\(enValue) vs \(localeCode)=\(localizedValue)")
+            }
         }
     }
 

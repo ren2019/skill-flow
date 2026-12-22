@@ -107,6 +107,24 @@ final class GroupCardScaleTests: XCTestCase {
                 showsLoadingStatPlaceholders: true
             )
         )
+        XCTAssertEqual(
+            GroupCardDisplayMode.localDiscovery.presentationProfile,
+            GroupCardDisplayMode.PresentationProfile(
+                scale: .home,
+                showsSubtitle: true,
+                showsMetaLine: true,
+                showsSectionTitles: true,
+                supportsCollapsedSkills: false,
+                usesPlainPrimaryActionIcon: false,
+                busyMessageStyle: .downloading,
+                showsHeaderDivider: true,
+                showsSummaryDivider: true,
+                reservesMinimumHeight: true,
+                showsLoadingStatPlaceholders: false
+            )
+        )
+        XCTAssertTrue(GroupCardDisplayMode.localDiscovery.isLocalDiscovery)
+        XCTAssertFalse(GroupCardDisplayMode.homeComfortable.isLocalDiscovery)
     }
 
     func testGroupCardTagMetricsStayAtCompactTwoThirdsSize() {
@@ -196,6 +214,17 @@ final class GroupCardScaleTests: XCTestCase {
             ),
             .readOnlyTags
         )
+    }
+
+    func testHomeDisplayModesReserveUniformGroupNoteSlotHeight() {
+        XCTAssertTrue(SharedGroupCard.reservesGroupNoteSlot(displayMode: .homeComfortable))
+        XCTAssertTrue(SharedGroupCard.reservesGroupNoteSlot(displayMode: .homeCompact))
+        XCTAssertFalse(SharedGroupCard.reservesGroupNoteSlot(displayMode: .menuComfortable))
+        XCTAssertFalse(SharedGroupCard.reservesGroupNoteSlot(displayMode: .menuCompact))
+        XCTAssertFalse(SharedGroupCard.reservesGroupNoteSlot(displayMode: .importSearch))
+        XCTAssertFalse(SharedGroupCard.reservesGroupNoteSlot(displayMode: .importRecommendation))
+        XCTAssertFalse(SharedGroupCard.reservesGroupNoteSlot(displayMode: .localDiscovery))
+        XCTAssertGreaterThanOrEqual(SharedGroupCard.groupNoteSlotHeight, 16)
     }
 
 }

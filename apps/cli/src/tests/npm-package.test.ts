@@ -69,7 +69,13 @@ describe.sequential("npm package", () => {
     expect(packedDesktopBridgeEntry).not.toMatch(internalImportPattern);
     expect(packedDesktopBridgeEntry).not.toMatch(desktopOnlyExternalImportPattern);
     await expect(
-      fs.stat(path.join(packedPackageRoot, "skills", "skill-flow", "SKILL.md")),
+      fs.stat(path.join(packedPackageRoot, "skills", "edit-skill", "SKILL.md")),
+    ).resolves.toBeTruthy();
+    await expect(
+      fs.stat(path.join(packedPackageRoot, "skills", "ask-skill", "SKILL.md")),
+    ).resolves.toBeTruthy();
+    await expect(
+      fs.stat(path.join(packedPackageRoot, "skills", "ask-skill", "agents", "openai.yaml")),
     ).resolves.toBeTruthy();
   });
 
@@ -92,7 +98,11 @@ describe.sequential("npm package", () => {
     expect(packageManifest.devDependencies).toBeUndefined();
     await expect(fs.stat(path.join(stageRoot, "dist", "cli.js"))).resolves.toBeTruthy();
     await expect(fs.stat(path.join(stageRoot, "dist", "desktop-bridge.js"))).resolves.toBeTruthy();
-    await expect(fs.stat(path.join(stageRoot, "skills", "skill-flow", "SKILL.md"))).resolves.toBeTruthy();
+    await expect(fs.stat(path.join(stageRoot, "skills", "edit-skill", "SKILL.md"))).resolves.toBeTruthy();
+    await expect(fs.stat(path.join(stageRoot, "skills", "ask-skill", "SKILL.md"))).resolves.toBeTruthy();
+    await expect(
+      fs.stat(path.join(stageRoot, "skills", "ask-skill", "agents", "openai.yaml")),
+    ).resolves.toBeTruthy();
   });
 
   test("desktop helper packaging includes built-in skills resource", async () => {

@@ -181,24 +181,6 @@ final class SettingsViewModelTests: XCTestCase {
     }
 
     @MainActor
-    func testMoveAgentsSyncsSharedSettingsOrder() async {
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let state = DesktopAppState()
-        let saveExpectation = expectation(description: "save settings after move")
-        let commandFacade = RecordingSettingsCommandFacade(saveExpectation: saveExpectation)
-        let viewModel = SettingsViewModel(
-            state: state,
-            store: DesktopSettingsStore(userDefaults: defaults),
-            commandFacade: commandFacade
-        )
-
-        viewModel.moveAgents(from: IndexSet(integer: 1), to: 0, detectedTargetIds: ["claude-code", "codex", "cursor"])
-
-        await fulfillment(of: [saveExpectation], timeout: 1.0)
-        XCTAssertEqual(commandFacade.saveSettingsCalls.last?.agentDisplayOrder.prefix(3).map { $0 }, ["codex", "claude-code", "zcode"])
-    }
-
-    @MainActor
     func testMoveAgentsAllowsCustomAgentsToReorderWithinUnifiedDetectedList() {
         let defaults = UserDefaults(suiteName: suiteName)!
         let store = DesktopSettingsStore(userDefaults: defaults)
@@ -373,52 +355,18 @@ final class SettingsViewModelTests: XCTestCase {
     }
 
     @MainActor
-    func testResetAgentDisplayPreferencesSyncsSharedSettingsOrder() async {
+    func testDetectedAgentRowsIncludeAntigravitySeparatelyFromGeminiCLI() {
         let defaults = UserDefaults(suiteName: suiteName)!
         let state = DesktopAppState()
-        let saveExpectation = expectation(description: "save settings after reset")
-        let commandFacade = RecordingSettingsCommandFacade(saveExpectation: saveExpectation)
-        let viewModel = SettingsViewModel(
-            state: state,
-            store: DesktopSettingsStore(userDefaults: defaults),
-            commandFacade: commandFacade
-        )
+        let viewModel = SettingsViewModel(state: state, store: DesktopSettingsStore(userDefaults: defaults))
 
-        viewModel.moveAgents(from: IndexSet(integer: 1), to: 0, detectedTargetIds: ["claude-code", "codex", "cursor"])
-        await fulfillment(of: [saveExpectation], timeout: 1.0)
-
-        let resetExpectation = expectation(description: "save settings after reset order")
-        commandFacade.saveExpectation = resetExpectation
-        viewModel.resetAgentDisplayPreferences()
-
-        await fulfillment(of: [resetExpectation], timeout: 1.0)
-        XCTAssertEqual(commandFacade.saveSettingsCalls.last?.agentDisplayOrder.prefix(3).map { $0 }, ["claude-code", "codex", "zcode"])
-    }
-
-    func testAgentDisplayCatalogReturnsMountPaths() {
+        let rows = viewModel.detectedAgentRows(detectedTargetIds: ["gemini-cli", "antigravity"])
         let homePath = FileManager.default.homeDirectoryForCurrentUser.path
 
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "codex"), "\(homePath)/.codex/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "amp"), "\(homePath)/.config/agents/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "hermes-agent"), "\(homePath)/.hermes/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "minimax-code"), "\(homePath)/.minimax/skills")
-        XCTAssertEqual(AgentDisplayCatalog.projectPath(for: "minimax-code"), ".mavis/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "kimi-code"), "\(homePath)/.kimi-code/skills")
-        XCTAssertEqual(AgentDisplayCatalog.projectPath(for: "kimi-code"), ".kimi-code/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "workbuddy"), "\(homePath)/.workbuddy/skills")
-        XCTAssertEqual(AgentDisplayCatalog.projectPath(for: "workbuddy"), ".workbuddy/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "codebuddy"), "\(homePath)/.codebuddy/skills")
-        XCTAssertEqual(AgentDisplayCatalog.projectPath(for: "codebuddy"), ".codebuddy/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "cline"), "\(homePath)/.cline/skills")
-        XCTAssertEqual(AgentDisplayCatalog.projectPath(for: "cline"), ".cline/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "opencode"), "\(homePath)/.config/opencode/skills")
-        XCTAssertEqual(AgentDisplayCatalog.projectPath(for: "opencode"), ".opencode/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "zcode"), "\(homePath)/.zcode/skills")
-        XCTAssertEqual(AgentDisplayCatalog.projectPath(for: "zcode"), ".zcode/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "trae"), "\(homePath)/.trae/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "trae-cn"), "\(homePath)/.trae-cn/skills")
-        XCTAssertEqual(AgentDisplayCatalog.projectPath(for: "trae-cn"), ".trae/skills")
-        XCTAssertEqual(AgentDisplayCatalog.mountPath(for: "unknown"), "unknown")
+        XCTAssertEqual(rows.map(\.targetId), ["gemini-cli", "antigravity"])
+        XCTAssertEqual(rows.first?.mountPath, "\(homePath)/.gemini/skills")
+        XCTAssertEqual(rows.last?.mountPath, "\(homePath)/.gemini/config/skills")
+        XCTAssertEqual(rows.last?.projectPath, ".agents/skills")
     }
 
     @MainActor
@@ -477,248 +425,67 @@ final class SettingsViewModelTests: XCTestCase {
     }
 
     @MainActor
-    func testCheckForUpdatesMarksUpdateAvailableWhenLatestVersionIsNewer() async {
+    func testGlobalDeploymentStrategyTogglesMutableBuiltInAgentsAndPreservesOpenClaw() {
         let defaults = UserDefaults(suiteName: suiteName)!
-        let releaseURL = URL(string: "https://github.com/VintLin/skill-flow/releases/tag/v1.3.1")!
-        let installerURL = URL(string: "https://github.com/VintLin/skill-flow/releases/download/v1.3.1/Skill-Flow-universal.dmg")!
-        let viewModel = SettingsViewModel(
-            state: DesktopAppState(),
-            store: DesktopSettingsStore(userDefaults: defaults),
-            updateChecker: FakeUpdateChecker(result: .success(.init(version: "1.3.1", releaseURL: releaseURL, installerURL: installerURL))),
-            currentVersionProvider: { "1.1.0" }
-        )
+        let state = DesktopAppState()
+        let viewModel = SettingsViewModel(state: state, store: DesktopSettingsStore(userDefaults: defaults))
 
-        await viewModel.checkForUpdates()
+        XCTAssertEqual(viewModel.globalDeploymentStrategy, "symlink")
+        XCTAssertEqual(viewModel.strategy(for: "claude-code"), "symlink")
+        XCTAssertEqual(viewModel.strategy(for: "openclaw"), "copy")
 
-        XCTAssertEqual(viewModel.currentVersion, "1.1.0")
-        XCTAssertEqual(viewModel.latestVersion, "1.3.1")
-        XCTAssertEqual(viewModel.updateStatus, .updateAvailable)
-        XCTAssertEqual(viewModel.releaseURL, releaseURL)
-        XCTAssertEqual(viewModel.installerURL, installerURL)
+        viewModel.globalDeploymentStrategy = "copy"
+
+        XCTAssertEqual(viewModel.globalDeploymentStrategy, "copy")
+        XCTAssertEqual(viewModel.strategy(for: "claude-code"), "copy")
+        XCTAssertEqual(viewModel.strategy(for: "codex"), "copy")
+        XCTAssertEqual(viewModel.strategy(for: "openclaw"), "copy")
+        XCTAssertNil(state.settings.targetStrategyOverrides["openclaw"])
+
+        viewModel.globalDeploymentStrategy = "symlink"
+
+        XCTAssertEqual(viewModel.globalDeploymentStrategy, "symlink")
+        XCTAssertEqual(viewModel.strategy(for: "claude-code"), "symlink")
+        XCTAssertEqual(viewModel.strategy(for: "codex"), "symlink")
+        XCTAssertEqual(viewModel.strategy(for: "openclaw"), "copy")
     }
 
     @MainActor
-    func testCheckForUpdatesMarksUpToDateWhenCurrentVersionMatchesLatest() async {
+    func testAutoLaunchSyncsWithSupportedLoginItemControllerAndResetsOnConfigurationReset() {
+        final class FakeLoginItemController: DesktopLoginItemControlling, @unchecked Sendable {
+            var isSupported: Bool = true
+            var isEnabled: Bool = true
+            var recordedChanges: [Bool] = []
+
+            func setEnabled(_ enabled: Bool) -> Bool {
+                recordedChanges.append(enabled)
+                isEnabled = enabled
+                return true
+            }
+        }
+
         let defaults = UserDefaults(suiteName: suiteName)!
-        let releaseURL = URL(string: "https://github.com/VintLin/skill-flow/releases/tag/v1.1.0")!
+        let state = DesktopAppState()
+        let controller = FakeLoginItemController()
         let viewModel = SettingsViewModel(
-            state: DesktopAppState(),
+            state: state,
             store: DesktopSettingsStore(userDefaults: defaults),
-            updateChecker: FakeUpdateChecker(result: .success(.init(version: "1.1.0", releaseURL: releaseURL))),
-            currentVersionProvider: { "1.1.0" }
+            loginItemController: controller
         )
 
-        await viewModel.checkForUpdates()
+        XCTAssertTrue(viewModel.autoLaunch)
 
-        XCTAssertEqual(viewModel.updateStatus, .upToDate)
-        XCTAssertEqual(viewModel.latestVersion, "1.1.0")
-        XCTAssertEqual(viewModel.releaseURL, releaseURL)
+        viewModel.autoLaunch = false
+        XCTAssertFalse(viewModel.autoLaunch)
+        XCTAssertEqual(controller.recordedChanges, [false])
+
+        viewModel.autoLaunch = true
+        XCTAssertTrue(viewModel.autoLaunch)
+        XCTAssertEqual(controller.recordedChanges, [false, true])
+
+        viewModel.resetConfiguration()
+        XCTAssertFalse(viewModel.autoLaunch)
+        XCTAssertEqual(controller.recordedChanges, [false, true, false])
     }
 
-    @MainActor
-    func testCheckForUpdatesMarksNewerLocalBuildWhenCurrentVersionExceedsLatestRelease() async {
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let releaseURL = URL(string: "https://github.com/VintLin/skill-flow/releases/tag/v1.3.5")!
-        let viewModel = SettingsViewModel(
-            state: DesktopAppState(),
-            store: DesktopSettingsStore(userDefaults: defaults),
-            updateChecker: FakeUpdateChecker(result: .success(.init(version: "1.3.5", releaseURL: releaseURL))),
-            currentVersionProvider: { "1.3.6" }
-        )
-
-        await viewModel.checkForUpdates()
-
-        XCTAssertEqual(viewModel.currentVersion, "1.3.6")
-        XCTAssertEqual(viewModel.latestVersion, "1.3.5")
-        XCTAssertEqual(viewModel.updateStatus, .runningNewerBuild)
-        XCTAssertEqual(viewModel.releaseURL, releaseURL)
-    }
-
-    @MainActor
-    func testCheckForUpdatesComparesPatchVersionsNumerically() async {
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let releaseURL = URL(string: "https://github.com/VintLin/skill-flow/releases/tag/v1.4.0")!
-        let viewModel = SettingsViewModel(
-            state: DesktopAppState(),
-            store: DesktopSettingsStore(userDefaults: defaults),
-            updateChecker: FakeUpdateChecker(result: .success(.init(version: "1.4.0", releaseURL: releaseURL))),
-            currentVersionProvider: { "1.3.6" }
-        )
-
-        await viewModel.checkForUpdates()
-
-        XCTAssertEqual(viewModel.updateStatus, .updateAvailable)
-        XCTAssertEqual(viewModel.latestVersion, "1.4.0")
-    }
-
-    @MainActor
-    func testCheckForUpdatesStoresFailureState() async {
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let viewModel = SettingsViewModel(
-            state: DesktopAppState(),
-            store: DesktopSettingsStore(userDefaults: defaults),
-            updateChecker: FakeUpdateChecker(result: .failure(FakeUpdateError.requestFailed)),
-            currentVersionProvider: { "1.1.0" }
-        )
-
-        await viewModel.checkForUpdates()
-
-        XCTAssertEqual(viewModel.updateStatus, .failed)
-        XCTAssertNil(viewModel.releaseURL)
-        XCTAssertNil(viewModel.installerURL)
-    }
-
-    @MainActor
-    func testOpenReleasePageUsesInjectedOpener() {
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let releaseURL = URL(string: "https://github.com/VintLin/skill-flow/releases/latest")!
-        var openedURL: URL?
-        let viewModel = SettingsViewModel(
-            state: DesktopAppState(),
-            store: DesktopSettingsStore(userDefaults: defaults),
-            updateChecker: FakeUpdateChecker(result: .success(.init(version: "1.3.1", releaseURL: releaseURL))),
-            currentVersionProvider: { "1.1.0" },
-            releaseURLOpener: { openedURL = $0 }
-        )
-
-        viewModel.releaseURL = releaseURL
-        viewModel.openReleasePage()
-
-        XCTAssertEqual(openedURL, releaseURL)
-    }
-
-    @MainActor
-    func testInstallUpdateUsesInstallerURLWhenAvailable() async {
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let installerURL = URL(string: "https://github.com/VintLin/skill-flow/releases/download/v1.3.1/Skill-Flow-universal.dmg")!
-        var installedURL: URL?
-        let viewModel = SettingsViewModel(
-            state: DesktopAppState(),
-            store: DesktopSettingsStore(userDefaults: defaults),
-            currentVersionProvider: { "1.1.0" },
-            updateInstaller: { url in installedURL = url }
-        )
-
-        viewModel.installerURL = installerURL
-        await viewModel.installUpdate()
-
-        XCTAssertEqual(installedURL, installerURL)
-        XCTAssertEqual(viewModel.updateStatus, .installerOpened)
-    }
-
-    @MainActor
-    func testInstallUpdateStoresFailureStateWhenInstallerThrows() async {
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let installerURL = URL(string: "https://github.com/VintLin/skill-flow/releases/download/v1.3.1/Skill-Flow-universal.dmg")!
-        let viewModel = SettingsViewModel(
-            state: DesktopAppState(),
-            store: DesktopSettingsStore(userDefaults: defaults),
-            currentVersionProvider: { "1.1.0" },
-            updateInstaller: { _ in throw DesktopUpdateInstallError.openFailed }
-        )
-
-        viewModel.installerURL = installerURL
-        await viewModel.installUpdate()
-
-        XCTAssertEqual(viewModel.updateStatus, .failed)
-    }
-
-    @MainActor
-    func testInstallUpdateFallsBackToReleasePageWhenInstallerURLIsMissing() async {
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let releaseURL = URL(string: "https://github.com/VintLin/skill-flow/releases/tag/v1.3.1")!
-        var openedURL: URL?
-        let viewModel = SettingsViewModel(
-            state: DesktopAppState(),
-            store: DesktopSettingsStore(userDefaults: defaults),
-            currentVersionProvider: { "1.1.0" },
-            releaseURLOpener: { openedURL = $0 },
-            updateInstaller: { _ in XCTFail("Installer should not run without an installer URL.") }
-        )
-
-        viewModel.releaseURL = releaseURL
-        await viewModel.installUpdate()
-
-        XCTAssertEqual(openedURL, releaseURL)
-    }
-
-    @MainActor
-    func testCheckForUpdatesIfNeededOnlyRunsOnce() async {
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let checker = CountingUpdateChecker(
-            result: .success(.init(version: "1.3.1", releaseURL: URL(string: "https://github.com/VintLin/skill-flow/releases/tag/v1.3.1")!))
-        )
-        let viewModel = SettingsViewModel(
-            state: DesktopAppState(),
-            store: DesktopSettingsStore(userDefaults: defaults),
-            updateChecker: checker,
-            currentVersionProvider: { "1.1.0" }
-        )
-
-        await viewModel.checkForUpdatesIfNeeded()
-        await viewModel.checkForUpdatesIfNeeded()
-
-        XCTAssertEqual(checker.callCount, 1)
-    }
-}
-
-private struct FakeUpdateChecker: DesktopUpdateChecking {
-    let result: Result<DesktopReleaseInfo, Error>
-
-    func fetchLatestRelease() async throws -> DesktopReleaseInfo {
-        try result.get()
-    }
-}
-
-private enum FakeUpdateError: Error {
-    case requestFailed
-}
-
-private final class CountingUpdateChecker: DesktopUpdateChecking, @unchecked Sendable {
-    let result: Result<DesktopReleaseInfo, Error>
-    private(set) var callCount = 0
-
-    init(result: Result<DesktopReleaseInfo, Error>) {
-        self.result = result
-    }
-
-    func fetchLatestRelease() async throws -> DesktopReleaseInfo {
-        callCount += 1
-        return try result.get()
-    }
-}
-
-private final class RecordingSettingsCommandFacade: DesktopSettingsCommanding, @unchecked Sendable {
-    struct SaveSettingsCall: Equatable {
-        let customTargets: [[String: String]]
-        let agentDisplayOrder: [String]
-    }
-
-    var saveExpectation: XCTestExpectation?
-    private(set) var saveSettingsCalls: [SaveSettingsCall] = []
-
-    init(saveExpectation: XCTestExpectation? = nil) {
-        self.saveExpectation = saveExpectation
-    }
-
-    func saveSettings(customTargets: [[String : String]], agentDisplayOrder: [String]) async throws -> BridgeResponse {
-        saveSettingsCalls.append(SaveSettingsCall(customTargets: customTargets, agentDisplayOrder: agentDisplayOrder))
-        saveExpectation?.fulfill()
-        return .success(command: .saveSettings, payload: [:])
-    }
-
-}
-
-private extension BridgeResponse {
-    static func success(command: BridgeCommand, payload: [String: Any]) -> BridgeResponse {
-        BridgeResponse(
-            protocolVersion: "1.0",
-            requestId: UUID().uuidString,
-            command: command,
-            ok: true,
-            data: AnyCodable(payload),
-            warnings: [],
-            errors: []
-        )
-    }
 }

@@ -112,6 +112,21 @@ final class GroupTagController {
         "workflow",
     ]
 
+    private struct HomeSnapshotCacheKey: Equatable {
+        let sourceIds: [String]
+        let sourceKeys: [String]
+        let memberSourceIds: [[String]]
+        let localeIdentifier: String
+        let selectedFilterKey: String?
+        let tagCollection: GroupTagCollection
+    }
+
+    private struct MigrationCacheKey: Equatable {
+        let sourceIds: [String]
+        let sourceKeys: [String]
+        let tagCollection: GroupTagCollection
+    }
+
     private let state: DesktopAppState
     private let store: DesktopGroupTagStore
     private let recommendationsProvider: () -> [ImportRecommendationEntry]
@@ -119,6 +134,9 @@ final class GroupTagController {
     private let sourceLocator: (String) -> String?
     private let collectionMemberSourceIds: (String) -> [String]
     private let randomAccent: () -> DesktopAccentColor
+    private var lastMigrationCacheKey: MigrationCacheKey?
+    private var cachedHomeSnapshotKey: HomeSnapshotCacheKey?
+    private var cachedHomeSnapshot: HomeSnapshot?
 
     init(
         state: DesktopAppState,
@@ -139,7 +157,20 @@ final class GroupTagController {
     }
 
     func resolvedTags(forSourceId sourceId: String, locale: Locale) -> [GroupTagDisplayItem] {
-        resolvedTagPreferences(forSourceId: sourceId, locale: locale, visitedSourceIds: [])
+        resolvedTags(forSourceId: sourceId, locale: locale, skipMigration: false)
+    }
+
+    private func resolvedTags(
+        forSourceId sourceId: String,
+        locale: Locale,
+        skipMigration: Bool
+    ) -> [GroupTagDisplayItem] {
+        resolvedTagPreferences(
+            forSourceId: sourceId,
+            locale: locale,
+            visitedSourceIds: [],
+            skipMigration: skipMigration
+        )
             .prefix(Self.maximumTagCount)
             .map { preference in
                 GroupTagDisplayItem(
@@ -153,7 +184,8 @@ final class GroupTagController {
     private func resolvedTagPreferences(
         forSourceId sourceId: String,
         locale: Locale,
-        visitedSourceIds: Set<String>
+        visitedSourceIds: Set<String>,
+        skipMigration: Bool = false
     ) -> [GroupTagPreference] {
         guard !visitedSourceIds.contains(sourceId) else {
             return []
@@ -161,11 +193,15 @@ final class GroupTagController {
 
         let memberSourceIds = normalizedSourceIds(collectionMemberSourceIds(sourceId))
         guard !memberSourceIds.isEmpty else {
-            migrateTagsIfNeeded(forSourceIds: [sourceId])
+            if !skipMigration {
+                migrateTagsIfNeeded(forSourceIds: [sourceId])
+            }
             return savedTagPreferences(forSourceId: sourceId, locale: locale)
         }
 
-        migrateTagsIfNeeded(forSourceIds: memberSourceIds)
+        if !skipMigration {
+            migrateTagsIfNeeded(forSourceIds: memberSourceIds)
+        }
         var merged: [GroupTagPreference] = []
         var seenTagKeys = Set<String>()
         var nextVisited = visitedSourceIds
@@ -174,7 +210,8 @@ final class GroupTagController {
             for preference in resolvedTagPreferences(
                 forSourceId: memberSourceId,
                 locale: locale,
-                visitedSourceIds: nextVisited
+                visitedSourceIds: nextVisited,
+                skipMigration: skipMigration
             ) {
                 if seenTagKeys.insert(Self.tagKey(for: preference)).inserted {
                     merged.append(preference)
@@ -188,7 +225,29 @@ final class GroupTagController {
     }
 
     func homeSnapshot(sourceIds: [String], locale: Locale) -> HomeSnapshot {
-        migrateTagsIfNeeded(forSourceIds: sourceIds)
+        let sourceKeys = sourceIds.map { groupKey(forSourceId: $0) }
+        let memberLists = sourceIds.map { normalizedSourceIds(collectionMemberSourceIds($0)) }
+        let allDirectKeysPresent = zip(sourceKeys, memberLists).allSatisfy { key, members in
+            !members.isEmpty || state.groupTags.tagCollection.tagsByGroupKey[key] != nil
+        }
+
+        if allDirectKeysPresent {
+            let cacheKey = HomeSnapshotCacheKey(
+                sourceIds: sourceIds,
+                sourceKeys: sourceKeys,
+                memberSourceIds: memberLists,
+                localeIdentifier: locale.identifier,
+                selectedFilterKey: state.groupTags.selectedHomeFilterKey,
+                tagCollection: state.groupTags.tagCollection
+            )
+            if cachedHomeSnapshotKey == cacheKey, let cachedHomeSnapshot {
+                return cachedHomeSnapshot
+            }
+        }
+
+        let allMigrationSourceIds = sourceIds + memberLists.flatMap { $0 }
+        migrateTagsIfNeeded(forSourceIds: allMigrationSourceIds)
+        migrateTagOrderingIfNeeded(locale: locale)
         var tagsBySourceID: [String: [GroupTagDisplayItem]] = [:]
         tagsBySourceID.reserveCapacity(sourceIds.count)
 
@@ -197,7 +256,7 @@ final class GroupTagController {
         var seenTagIDs = Set<String>()
 
         for sourceId in sourceIds {
-            let tags = resolvedTags(forSourceId: sourceId, locale: locale)
+            let tags = resolvedTags(forSourceId: sourceId, locale: locale, skipMigration: true)
             tagsBySourceID[sourceId] = tags
 
             for item in tags {
@@ -208,7 +267,10 @@ final class GroupTagController {
             }
         }
 
-        let orderedTags = reconciledAvailableTags(availableTags)
+        let orderedTags = reconciledAvailableTags(
+            availableTags,
+            tagCountsByID: tagCountsByID
+        )
         let tagRankByID = Dictionary(uniqueKeysWithValues: orderedTags.enumerated().map { index, item in
             (item.id, index)
         })
@@ -239,7 +301,7 @@ final class GroupTagController {
                 : []
         }
 
-        return HomeSnapshot(
+        let snapshot = HomeSnapshot(
             availableTags: orderedTags,
             tagCountsByID: tagCountsByID,
             selectedKey: selectedKey,
@@ -249,6 +311,16 @@ final class GroupTagController {
             tagRankByID: tagRankByID,
             visibleSourceIDSet: visibleSourceIDSet
         )
+        cachedHomeSnapshotKey = HomeSnapshotCacheKey(
+            sourceIds: sourceIds,
+            sourceKeys: sourceKeys,
+            memberSourceIds: memberLists,
+            localeIdentifier: locale.identifier,
+            selectedFilterKey: state.groupTags.selectedHomeFilterKey,
+            tagCollection: state.groupTags.tagCollection
+        )
+        cachedHomeSnapshot = snapshot
+        return snapshot
     }
 
     func availableHomeTags(sourceIds: [String], locale: Locale) -> [GroupTagDisplayItem] {
@@ -331,12 +403,32 @@ final class GroupTagController {
         return .removed
     }
 
-    func moveHomeTag(sourceTagID: String, targetTagID: String, placement: HomeTagMovePlacement) {
+    func hasCustomHomeTagOrder() -> Bool {
+        state.groupTags.tagCollection.orderingMode == .custom
+            || (
+                state.groupTags.tagCollection.orderingMode == .defaultCount
+                    && !state.groupTags.tagCollection.orderedTagKeys.isEmpty
+            )
+    }
+
+    func resetHomeTagOrder() {
+        state.groupTags.tagCollection.orderingMode = .defaultCount
+        state.groupTags.tagCollection.orderedTagKeys = []
+        state.groupTags.tagCollection.schemaVersion = GroupTagCollection.currentSchemaVersion
+        store.saveTagCollection(state.groupTags.tagCollection)
+    }
+
+    func moveHomeTag(
+        sourceTagID: String,
+        targetTagID: String,
+        placement: HomeTagMovePlacement,
+        visibleTagIDs: [String]? = nil
+    ) {
         guard sourceTagID != targetTagID else {
             return
         }
 
-        var ordered = state.groupTags.tagCollection.orderedTagKeys
+        var ordered = visibleTagIDs ?? state.groupTags.tagCollection.orderedTagKeys
         guard let sourceIndex = ordered.firstIndex(of: sourceTagID),
               let targetIndex = ordered.firstIndex(of: targetTagID) else {
             return
@@ -347,6 +439,8 @@ final class GroupTagController {
         let insertionIndex = placement == .before ? adjustedTargetIndex : adjustedTargetIndex + 1
         ordered.insert(source, at: min(insertionIndex, ordered.count))
         state.groupTags.tagCollection.orderedTagKeys = ordered
+        state.groupTags.tagCollection.orderingMode = .custom
+        state.groupTags.tagCollection.schemaVersion = GroupTagCollection.currentSchemaVersion
         store.saveTagCollection(state.groupTags.tagCollection)
     }
 
@@ -364,6 +458,15 @@ final class GroupTagController {
             return Array(stored.prefix(Self.maximumTagCount))
         }
 
+        // The in-memory collection can be older than another desktop package's
+        // shared-suite write. Reload before initializing a missing key so a
+        // stale empty snapshot cannot erase the latest tag collection.
+        let latestCollection = store.loadTagCollection()
+        if let stored = latestCollection.tagsByGroupKey[key] {
+            state.groupTags.tagCollection = latestCollection
+            return Array(stored.prefix(Self.maximumTagCount))
+        }
+
         let defaults = Array(
             (presetTags(
                 canonicalRepo: sourceCanonicalRepo(sourceId),
@@ -371,8 +474,10 @@ final class GroupTagController {
                 locale: locale
             ) ?? []).prefix(Self.maximumTagCount)
         )
-        state.groupTags.tagCollection.tagsByGroupKey[key] = defaults
-        store.saveTagCollection(state.groupTags.tagCollection)
+        var nextCollection = latestCollection
+        nextCollection.tagsByGroupKey[key] = defaults
+        state.groupTags.tagCollection = nextCollection
+        store.saveTagCollection(nextCollection)
         return defaults
     }
 
@@ -403,10 +508,21 @@ final class GroupTagController {
     }
 
     private func migrateTagsIfNeeded(forSourceIds sourceIds: [String]) {
-        let identities = sourceIds.map { sourceId in
+        guard !sourceIds.isEmpty else { return }
+        let sourceKeys = sourceIds.map { groupKey(forSourceId: $0) }
+        let migrationKey = MigrationCacheKey(
+            sourceIds: sourceIds,
+            sourceKeys: sourceKeys,
+            tagCollection: state.groupTags.tagCollection
+        )
+        if lastMigrationCacheKey == migrationKey {
+            return
+        }
+
+        let identities = zip(sourceIds, sourceKeys).map { sourceId, currentKey in
             GroupTagMigration.sourceIdentity(
                 sourceId: sourceId,
-                currentKey: groupKey(forSourceId: sourceId),
+                currentKey: currentKey,
                 sourceLocator: sourceLocator(sourceId),
                 sourceCanonicalRepo: sourceCanonicalRepo(sourceId)
             )
@@ -416,14 +532,23 @@ final class GroupTagController {
             sourceIdentities: identities
         )
         guard migrated != state.groupTags.tagCollection else {
+            lastMigrationCacheKey = migrationKey
             return
         }
 
         state.groupTags.tagCollection = migrated
+        lastMigrationCacheKey = MigrationCacheKey(
+            sourceIds: sourceIds,
+            sourceKeys: sourceKeys,
+            tagCollection: migrated
+        )
         store.saveTagCollection(migrated)
     }
 
-    private func reconciledAvailableTags(_ tags: [GroupTagDisplayItem]) -> [GroupTagDisplayItem] {
+    private func reconciledAvailableTags(
+        _ tags: [GroupTagDisplayItem],
+        tagCountsByID: [String: Int]
+    ) -> [GroupTagDisplayItem] {
         let tagsByID = Dictionary(uniqueKeysWithValues: tags.map { ($0.id, $0) })
         let existingGlobalTagIDs = Set(
             state.groupTags.tagCollection.tagsByGroupKey.values
@@ -434,15 +559,77 @@ final class GroupTagController {
         let orderedVisibleIDs = Set(orderedVisible.map(\.id))
         let appended = tags
             .filter { !orderedVisibleIDs.contains($0.id) }
-            .sorted(by: Self.sortTags)
-        let reconciledOrder = currentOrder + appended.map(\.id)
+            .sorted { Self.sortTags($0, $1, tagCountsByID: tagCountsByID) }
+        let countOrderedTags = tags.sorted {
+            Self.sortTags($0, $1, tagCountsByID: tagCountsByID)
+        }
+        if state.groupTags.tagCollection.orderingMode == .defaultCount,
+           !state.groupTags.tagCollection.orderedTagKeys.isEmpty {
+            state.groupTags.tagCollection.orderingMode = .custom
+            store.saveTagCollection(state.groupTags.tagCollection)
+        }
+        let effectiveMode = state.groupTags.tagCollection.orderingMode
+        let result: [GroupTagDisplayItem]
+        let reconciledOrder: [String]
+
+        switch effectiveMode {
+        case .custom:
+            result = orderedVisible + appended
+            reconciledOrder = currentOrder + appended.map(\.id)
+        case .defaultCount:
+            result = countOrderedTags
+            reconciledOrder = state.groupTags.tagCollection.orderedTagKeys
+        case .legacy:
+            result = countOrderedTags
+            reconciledOrder = state.groupTags.tagCollection.orderedTagKeys
+        }
 
         if reconciledOrder != state.groupTags.tagCollection.orderedTagKeys {
             state.groupTags.tagCollection.orderedTagKeys = reconciledOrder
             store.saveTagCollection(state.groupTags.tagCollection)
         }
 
-        return orderedVisible + appended
+        return result
+    }
+
+    private func migrateTagOrderingIfNeeded(locale: Locale) {
+        guard state.groupTags.tagCollection.orderingMode == .legacy
+            || state.groupTags.tagCollection.schemaVersion < GroupTagCollection.currentSchemaVersion
+        else {
+            return
+        }
+
+        let allTagsByID = Dictionary(
+            state.groupTags.tagCollection.tagsByGroupKey.values
+                .flatMap { $0 }
+                .map { preference in
+                    (
+                        Self.tagKey(for: preference),
+                        GroupTagDisplayItem(
+                            id: Self.tagKey(for: preference),
+                            title: Self.displayTitle(for: preference, locale: locale),
+                            accent: preference.accent
+                        )
+                    )
+                },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let historicalDefaultOrder = allTagsByID.values
+            .sorted(by: Self.sortTagsByTitle)
+            .map(\.id)
+        let savedOrder = state.groupTags.tagCollection.orderedTagKeys.filter {
+            allTagsByID[$0] != nil
+        }
+        let mode: TagOrderingMode = savedOrder.isEmpty || savedOrder == historicalDefaultOrder
+            ? .defaultCount
+            : .custom
+
+        state.groupTags.tagCollection.schemaVersion = GroupTagCollection.currentSchemaVersion
+        state.groupTags.tagCollection.orderingMode = mode
+        if mode == .defaultCount {
+            state.groupTags.tagCollection.orderedTagKeys = []
+        }
+        store.saveTagCollection(state.groupTags.tagCollection)
     }
 
     private func presetTags(canonicalRepo: String?, locator: String?, locale: Locale) -> [GroupTagPreference]? {
@@ -488,7 +675,20 @@ final class GroupTagController {
         }
     }
 
-    private static func sortTags(_ lhs: GroupTagDisplayItem, _ rhs: GroupTagDisplayItem) -> Bool {
+    private static func sortTags(
+        _ lhs: GroupTagDisplayItem,
+        _ rhs: GroupTagDisplayItem,
+        tagCountsByID: [String: Int]
+    ) -> Bool {
+        let leftCount = tagCountsByID[lhs.id, default: 0]
+        let rightCount = tagCountsByID[rhs.id, default: 0]
+        if leftCount != rightCount {
+            return leftCount > rightCount
+        }
+        return sortTagsByTitle(lhs, rhs)
+    }
+
+    private static func sortTagsByTitle(_ lhs: GroupTagDisplayItem, _ rhs: GroupTagDisplayItem) -> Bool {
         return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
     }
 

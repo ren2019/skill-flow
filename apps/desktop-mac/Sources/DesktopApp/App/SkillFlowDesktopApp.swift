@@ -18,6 +18,7 @@ struct SkillFlowDesktopApp: App {
             .background(WindowTitlebarConfigurator())
             .onAppear {
                 appDelegate.terminationCoordinator = container.terminationCoordinator
+                appDelegate.updater = container.updater
             }
         }
         .windowStyle(.hiddenTitleBar)
@@ -40,11 +41,24 @@ struct SkillFlowDesktopApp: App {
             }
             .environment(\.locale, selectedLocale)
         } label: {
-            if let image = MenuBarIcon.image() {
-                Image(nsImage: image)
-                    .renderingMode(.template)
-            } else {
-                Image(systemName: menuIcon)
+            ZStack(alignment: .topTrailing) {
+                if let image = MenuBarIcon.image() {
+                    Image(nsImage: image)
+                        .renderingMode(.template)
+                } else {
+                    Image(systemName: menuIcon)
+                }
+
+                if container.updater.snapshot.showsHeaderIndicator {
+                    Circle()
+                        .fill(
+                            container.updater.snapshot.failure == nil
+                                ? AppTheme.brand(for: container.settingsViewModel.currentAccent, in: container.settingsViewModel.currentThemeMode)
+                                : .orange
+                        )
+                        .frame(width: 5, height: 5)
+                        .offset(x: 2, y: -1)
+                }
             }
         }
         .menuBarExtraStyle(.window)
@@ -57,11 +71,28 @@ struct SkillFlowDesktopApp: App {
     private var menuIcon: String {
         container.mainViewModel.healthStatus.menuIconSystemName
     }
+
 }
 
 @MainActor
 final class SkillFlowApplicationDelegate: NSObject, NSApplicationDelegate {
     weak var terminationCoordinator: ApplicationTerminationCoordinator?
+    weak var updater: DesktopAppUpdater?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        DispatchQueue.main.async {
+            self.activateMainWindow()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            self.activateMainWindow()
+        }
+    }
+
+    private func activateMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.windows.first(where: { $0.identifier?.rawValue == "main-window" && $0.canBecomeKey })?.makeKeyAndOrderFront(nil)
+        NSApp.keyWindow?.orderFrontRegardless()
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let terminationCoordinator else { return .terminateNow }
@@ -71,6 +102,10 @@ final class SkillFlowApplicationDelegate: NSObject, NSApplicationDelegate {
         if disposition == .terminateLater {
             sender.activate(ignoringOtherApps: true)
             sender.windows.first(where: { $0.canBecomeKey })?.makeKeyAndOrderFront(nil)
+        }
+        if disposition == .terminateNow,
+           terminationCoordinator.phase == .idle {
+            _ = updater?.installOnQuitIfReady()
         }
         return disposition == .terminateNow ? .terminateNow : .terminateLater
     }
@@ -206,7 +241,32 @@ private struct WindowTitlebarConfigurator: NSViewRepresentable {
 
             NotificationCenter.default.removeObserver(self)
             configuredWindow = window
+            activate(window: window)
             observeWindowLayoutChanges(for: window)
+        }
+
+        @MainActor
+        private func activate(window: NSWindow) {
+            // SwiftUI can create the main window while the app remains inactive
+            // because the same process also owns MenuBarExtra. In that state
+            // AX actions can still invoke child buttons, while real mouse input
+            // remains with the previously active application.
+            bringToFront(window: window)
+            DispatchQueue.main.async { @MainActor [weak self, weak window] in
+                guard let self, let window else { return }
+                self.bringToFront(window: window)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { @MainActor [weak self, weak window] in
+                guard let self, let window else { return }
+                self.bringToFront(window: window)
+            }
+        }
+
+        @MainActor
+        private func bringToFront(window: NSWindow) {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
         }
 
         private func observeWindowLayoutChanges(for window: NSWindow) {

@@ -11,6 +11,7 @@ final class GroupOperationCoordinator {
         let selectedSkills: [ImportSkillSelection]
         let skillSelectionMode: ImportSkillSelectionMode
         let enabledTargets: [String]
+        let acknowledgeSecurityWarnings: Bool
     }
 
     struct Hosts {
@@ -31,7 +32,11 @@ final class GroupOperationCoordinator {
     private var pendingImportRequestsByGroupId: [String: PendingImportRequest] = [:]
     @ObservationIgnored private var importPreparationTasksByGroupId: [String: Task<Void, Never>] = [:]
     private var isDraining = false
+    private var drainGeneration = 0
     private var hosts: Hosts?
+    private(set) var bulkUpdateId: UUID?
+    private var bulkUpdatePhases: [String: GroupOperationQueue.Phase] = [:]
+    private var completedBulkSourceIds: Set<String> = []
     /// Test-only busy markers that do not occupy the FIFO running slot.
     private var testingImportPhaseOverrides: [String: GroupOperationQueue.Phase] = [:]
 
@@ -120,7 +125,8 @@ final class GroupOperationCoordinator {
         locator: String,
         selectedSkills: [ImportSkillSelection],
         skillSelectionMode: ImportSkillSelectionMode,
-        enabledTargets: [String]
+        enabledTargets: [String],
+        acknowledgeSecurityWarnings: Bool = false
     ) async {
         let normalized = groupId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else {
@@ -136,7 +142,8 @@ final class GroupOperationCoordinator {
                 locator: locator,
                 selectedSkills: selectedSkills,
                 skillSelectionMode: skillSelectionMode,
-                enabledTargets: enabledTargets
+                enabledTargets: enabledTargets,
+                acknowledgeSecurityWarnings: acknowledgeSecurityWarnings
             )
             pendingImportRequestsByGroupId[normalized] = request
             if isDraining {
@@ -151,6 +158,7 @@ final class GroupOperationCoordinator {
     /// must be cancelled before AppKit may finish terminating.
     @discardableResult
     func shutdownForTermination() -> GroupOperationQueue.Operation? {
+        drainGeneration &+= 1
         let active = queue.shutdown()
         pendingImportRequestsByGroupId.removeAll()
         importPreparationTasksByGroupId.values.forEach { $0.cancel() }
@@ -160,7 +168,12 @@ final class GroupOperationCoordinator {
     }
 
     func resumeAfterRecovery() {
+        drainGeneration &+= 1
+        isDraining = false
         queue.resumeAfterRecovery()
+        bulkUpdateId = nil
+        bulkUpdatePhases = [:]
+        completedBulkSourceIds = []
         publishPhases()
     }
 
@@ -168,16 +181,19 @@ final class GroupOperationCoordinator {
         guard !isDraining else {
             return
         }
+        let generation = drainGeneration
         isDraining = true
         defer {
-            isDraining = false
-            publishPhases()
-            if queue.hasQueuedWork {
-                Task { await self.drain() }
+            if drainGeneration == generation {
+                isDraining = false
+                publishPhases()
+                if queue.hasQueuedWork {
+                    Task { await self.drain() }
+                }
             }
         }
 
-        while let operation = queue.startNext() {
+        while drainGeneration == generation, let operation = queue.startNext() {
             publishPhases()
             switch operation {
             case .update(let sourceId):
@@ -187,6 +203,7 @@ final class GroupOperationCoordinator {
             case .importGroup(let groupId):
                 await runImport(groupId: groupId)
             }
+            guard drainGeneration == generation else { return }
             queue.completeRunning()
             publishPhases()
         }
@@ -206,7 +223,28 @@ final class GroupOperationCoordinator {
             hosts?.onSkippedMissing()
             return
         }
+        bulkUpdateId = UUID()
+        bulkUpdatePhases = Dictionary(uniqueKeysWithValues: existing.map { ($0, .queued) })
+        completedBulkSourceIds = Set(sourceIds).subtracting(existing)
+        publishPhases()
+        defer {
+            bulkUpdateId = nil
+            bulkUpdatePhases = [:]
+            completedBulkSourceIds = []
+        }
         await hosts?.performBulkUpdate(existing)
+    }
+
+    func receiveUpdateProgress(_ event: BridgeUpdateProgress, operationId: UUID) {
+        guard bulkUpdateId == operationId,
+              bulkUpdatePhases[event.sourceId] != nil,
+              !completedBulkSourceIds.contains(event.sourceId) else { return }
+        if event.phase.isTerminal {
+            completedBulkSourceIds.insert(event.sourceId)
+        } else {
+            bulkUpdatePhases[event.sourceId] = event.phase == .queued ? .queued : .running
+        }
+        publishPhases()
     }
 
     private func runImport(groupId: String) async {
@@ -245,6 +283,16 @@ final class GroupOperationCoordinator {
 
     private func publishPhases() {
         updatePhases = queue.snapshotUpdatePhases()
+        if bulkUpdateId != nil {
+            for sourceId in completedBulkSourceIds {
+                updatePhases.removeValue(forKey: sourceId)
+            }
+            for (sourceId, phase) in bulkUpdatePhases {
+                if !completedBulkSourceIds.contains(sourceId) {
+                    updatePhases[sourceId] = phase
+                }
+            }
+        }
         var nextImportPhases = queue.snapshotImportPhases()
         for (groupId, phase) in testingImportPhaseOverrides {
             if nextImportPhases[groupId] != .running {

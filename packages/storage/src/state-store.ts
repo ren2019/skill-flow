@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -61,7 +62,7 @@ export class StateStoreError extends Error {
 export class StateStore {
   private initPromise: Promise<void> | undefined;
   private ioQueue: Promise<void> = Promise.resolve();
-  private mutationLockDepth = 0;
+  private readonly mutationLockContext = new AsyncLocalStorage<boolean>();
 
   constructor(private readonly stateRoot: string) {}
 
@@ -87,7 +88,10 @@ export class StateStore {
 
   async init(): Promise<void> {
     if (!this.initPromise) {
-      this.initPromise = this.initializeState();
+      this.initPromise = this.initializeState().catch((error) => {
+        this.initPromise = undefined;
+        throw error;
+      });
     }
     await this.initPromise;
   }
@@ -108,6 +112,27 @@ export class StateStore {
         preferences,
         collections,
       );
+      return { manifest, lockFile, preferences, collections };
+    });
+  }
+
+  /** Inspect existing authority without initialization, migration, or filesystem locks. */
+  async readStateReadonly(): Promise<StateStoreState | undefined> {
+    return this.withIoLock(async () => {
+      const present = await Promise.all(AUTHORITY_FILES.map(async (name) => {
+        try {
+          await fs.lstat(this.getAuthorityPath(name));
+          return true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+          throw error;
+        }
+      }));
+      if (present.every((exists) => !exists)) return undefined;
+      const [manifest, lockFile, preferences, collections] = await Promise.all([
+        this.readManifestRaw(), this.readLockRaw(), this.readPreferencesRaw(), this.readCollectionsRaw(),
+      ]);
+      assertMigrationGenerationMatch(this.stateRoot, manifest, lockFile, preferences, collections);
       return { manifest, lockFile, preferences, collections };
     });
   }
@@ -210,16 +235,11 @@ export class StateStore {
 
   async withMutationLock<T>(task: () => Promise<T>): Promise<T> {
     await this.init();
-    if (this.mutationLockDepth > 0) {
+    if (this.mutationLockContext.getStore()) {
       return task();
     }
     return withFileLock(path.join(this.stateRoot, ".mutation.lock"), async () => {
-      this.mutationLockDepth += 1;
-      try {
-        return await task();
-      } finally {
-        this.mutationLockDepth -= 1;
-      }
+      return this.mutationLockContext.run(true, task);
     }, {
       metadata: {
         command: process.argv.join(" "),
@@ -274,6 +294,7 @@ export class StateStore {
         projectSourceDrafts: {},
         customTargets: [],
         agentDisplayOrder: [],
+        projectScopePolicies: {},
       }),
       writeCollections(this.stateRoot, {
         schemaVersion: 2,
@@ -284,7 +305,7 @@ export class StateStore {
   }
 
   private readManifestRaw(): Promise<ManifestFile> {
-    return readAuthorityFile(this.manifestPath, assertManifestFile);
+    return readAuthorityFile(this.manifestPath, assertManifestFile).then(normalizeManifestFile);
   }
 
   private readLockRaw(): Promise<LockFile> {
@@ -292,7 +313,10 @@ export class StateStore {
   }
 
   private readPreferencesRaw(): Promise<PreferencesFile> {
-    return readAuthorityFile(this.preferencesPath, assertPreferencesFile);
+    return readAuthorityFile(this.preferencesPath, assertPreferencesFile).then((preferences) => ({
+      ...preferences,
+      projectScopePolicies: preferences.projectScopePolicies ?? {},
+    }));
   }
 
   private readCollectionsRaw(): Promise<CollectionsFile> {
@@ -358,22 +382,24 @@ async function writeAuthorityStateTransaction(
   }));
 
   try {
-    for (const file of files) {
-      await fs.writeFile(
-        file.stagedPath,
-        `${JSON.stringify(file.payload, null, 2)}\n`,
-        "utf8",
-      );
-    }
+    await Promise.all(
+      files.map((file) =>
+        fs.writeFile(
+          file.stagedPath,
+          `${JSON.stringify(file.payload, null, 2)}\n`,
+          "utf8",
+        ),
+      ),
+    );
   } catch (error) {
     await cleanupAuthorityTransactionFiles(files);
     throw error;
   }
 
   try {
-    for (const file of files) {
-      await fs.copyFile(file.targetPath, file.backupPath);
-    }
+    await Promise.all(
+      files.map((file) => fs.copyFile(file.targetPath, file.backupPath)),
+    );
   } catch (error) {
     await cleanupAuthorityTransactionFiles(files);
     throw error;
@@ -483,6 +509,9 @@ function assertLockFile(payload: unknown, filePath: string): asserts payload is 
   assertRecordField(payload, filePath, "sources");
   assertArrayField(payload, filePath, "leafInventory");
   assertArrayField(payload, filePath, "projections");
+  if (payload.routerProjections !== undefined) {
+    assertArrayField(payload, filePath, "routerProjections");
+  }
   assertLeafInventory(payload.leafInventory as unknown[], filePath);
   assertProjections(payload.projections as unknown[], filePath);
   assertExternalLockSources(payload.sources as Record<string, unknown>, filePath);
@@ -582,6 +611,26 @@ function normalizeLockFile(lockFile: LockFile): LockFile {
   };
 }
 
+function normalizeManifestFile(manifest: ManifestFile): ManifestFile {
+  return {
+    ...manifest,
+    bindings: Object.fromEntries(Object.entries(manifest.bindings).map(([sourceId, binding]) => [
+      sourceId,
+      {
+        ...binding,
+        ...(binding.directLeafIdsByTarget ? {
+          directLeafIdsByTarget: Object.fromEntries(
+            Object.entries(binding.directLeafIdsByTarget).map(([target, leafIds]) => [
+              target,
+              [...new Set(leafIds ?? [])],
+            ]),
+          ),
+        } : {}),
+      },
+    ])),
+  };
+}
+
 function assertPreferencesFile(
   payload: unknown,
   filePath: string,
@@ -593,6 +642,15 @@ function assertPreferencesFile(
   assertRecordField(payload, filePath, "projectSourceDrafts");
   assertArrayField(payload, filePath, "customTargets");
   assertArrayField(payload, filePath, "agentDisplayOrder");
+  if (payload.projectScopePolicies !== undefined) {
+    assertRecordField(payload, filePath, "projectScopePolicies");
+  }
+  if (payload.skillRouter !== undefined) {
+    assertRecordField(payload, filePath, "skillRouter");
+  }
+  if (payload.targetStrategyOverrides !== undefined) {
+    assertRecordField(payload, filePath, "targetStrategyOverrides");
+  }
 }
 
 function assertCollectionsFile(
@@ -717,6 +775,9 @@ function assertProjections(
 
     assertStringField(projection, filePath, `${itemPath}.strategy`);
     assertProjectionStatus(projection, filePath, `${itemPath}.status`);
+    if ("projectId" in projection && typeof projection.projectId !== "string") {
+      throwInvalidAuthorityField(filePath, `${itemPath}.projectId`, "string");
+    }
     if ("targetRootPath" in projection && typeof projection.targetRootPath !== "string") {
       throwInvalidAuthorityField(filePath, `${itemPath}.targetRootPath`, "string");
     }

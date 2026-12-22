@@ -148,6 +148,8 @@ enum DetailRouteBootstrap {
 struct DetailScreen: View {
     @Environment(\.locale) private var locale
     @State private var isEditingTags = false
+    @State private var noteDraft = ""
+    @State private var noteKey = ""
 
     private let detailHeaderMinHeight: CGFloat = DetailSidebarLayout.headerMinHeight
     private let detailToggleWidth: CGFloat = 34
@@ -215,6 +217,7 @@ struct DetailScreen: View {
         fallbackRow: SourceRow?
     ) -> some View {
         let skills = detail?.skills ?? []
+        let isConfigurationReadOnly = detail?.saveState.phase == .readOnly
         let selectedItemId = DetailRouteBootstrap.selectedSidebarItemId(state: screenState, sourceId: groupId)
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -229,10 +232,19 @@ struct DetailScreen: View {
                     }
 
                     VStack(alignment: .leading, spacing: 0) {
-                        detailGroupListRow(groupId: groupId, detail: detail, fallbackRow: fallbackRow)
+                        detailGroupListRow(
+                            groupId: groupId,
+                            detail: detail,
+                            fallbackRow: fallbackRow,
+                            isConfigurationReadOnly: isConfigurationReadOnly
+                        )
                         detailSkillsLabelRow
                         ForEach(skills) { skill in
-                            detailSkillListRow(groupId: groupId, skill: skill)
+                            detailSkillListRow(
+                                groupId: groupId,
+                                skill: skill,
+                                isConfigurationReadOnly: isConfigurationReadOnly
+                            )
                         }
                     }
                     .padding(.leading, 14)
@@ -275,10 +287,18 @@ struct DetailScreen: View {
                 detailSkillHeader(skill: selectedSkill, fallbackGroupId: groupId)
             }
 
+            if let saveState = detail?.saveState, saveState.phase != .idle {
+                configurationStatus(saveState, sourceId: groupId)
+            }
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if showingGroupOverview {
-                        detailGroupOverview(groupId: groupId, detail: detail)
+                        detailGroupOverview(
+                            groupId: groupId,
+                            detail: detail,
+                            isConfigurationReadOnly: detail?.saveState.phase == .readOnly
+                        )
                     } else if isSkillLoading {
                         detailSkillLoadingPlaceholder()
                     } else if let selectedSkill {
@@ -306,15 +326,108 @@ struct DetailScreen: View {
         .onTapGesture {
             isEditingTags = false
         }
+        .task(id: "\(groupId):\(selectedSkill?.id ?? "group")") {
+            if showingGroupOverview {
+                let leafIds = detail?.skills.map(\.id) ?? []
+                guard !leafIds.isEmpty else { return }
+                await container.inspectGroupSecurity(sourceId: groupId, leafIds: leafIds)
+            } else if let selectedSkill {
+                await container.inspectSkillSecurity(sourceId: groupId, leafId: selectedSkill.id)
+            }
+        }
+        .confirmationDialog(
+            t("detail.document.unsaved.title"),
+            isPresented: Binding(
+                get: { screenState.isUnsavedLeaveConfirmPresented },
+                set: { if !$0 { container.cancelUnsavedLeave() } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(t("detail.document.unsaved.discard"), role: .destructive) {
+                container.confirmDiscardAndLeave()
+            }
+            Button(t("settings.action.cancel"), role: .cancel) {
+                container.cancelUnsavedLeave()
+            }
+        } message: {
+            Text(t("detail.document.unsaved.message"))
+        }
+    }
+
+    private func securityReviewSection(groupId: String, leafId: String) -> some View {
+        DetailSecurityReviewSection(
+            groupId: groupId,
+            leafId: leafId,
+            scanState: container.securityScanState(for: leafId),
+            theme: theme,
+            accent: accent,
+            locale: locale,
+            onRetry: {
+                Task { await container.retrySkillSecurity(sourceId: groupId, leafId: leafId) }
+            }
+        )
+    }
+
+    private func configurationStatus(_ saveState: SaveState, sourceId: String) -> some View {
+        let statusText: String
+        switch saveState.phase {
+        case .idle:
+            statusText = ""
+        case .saving:
+            statusText = t("common.status.applying")
+        case .pending:
+            statusText = t("configuration.status.pending")
+        case .saved:
+            statusText = t("configuration.status.saved")
+        case .failed:
+            statusText = saveState.detail ?? t("toast.save.failed", "")
+        case .conflicted:
+            statusText = saveState.detail ?? t("configuration.status.conflicted")
+        case .readOnly:
+            statusText = t("configuration.status.read_only")
+        }
+
+        return HStack(spacing: 8) {
+            Text(statusText)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(AppTheme.textPrimary(for: theme))
+                .lineLimit(2)
+
+            Spacer(minLength: 0)
+
+            if saveState.phase == .failed || saveState.phase == .conflicted {
+                Button(t("import.action.retry_prepare")) {
+                    container.retryConfiguration(sourceId: sourceId)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(AppTheme.documentBlock(for: theme))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
     }
 
     private func detailGroupOverview(
         groupId: String,
-        detail: DetailViewModel?
+        detail: DetailViewModel?,
+        isConfigurationReadOnly: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             detailTagRail(groupId: groupId)
-            detailAgentRail(groupId: groupId, detail: detail, isLoading: detail == nil)
+            detailNoteSection(sourceId: groupId)
+            if let detail, !detail.skills.isEmpty {
+                detailGroupSecuritySummaryRow(groupId: groupId, detail: detail)
+            }
+            detailAgentRail(
+                groupId: groupId,
+                detail: detail,
+                isLoading: detail == nil,
+                isConfigurationReadOnly: isConfigurationReadOnly
+            )
 
             if let detail, !detail.groupDocuments.isEmpty {
                 detailGroupDocuments(detail, groupId: groupId)
@@ -324,12 +437,58 @@ struct DetailScreen: View {
         }
     }
 
+    @ViewBuilder
+    private func detailGroupSecuritySummaryRow(groupId: String, detail: DetailViewModel) -> some View {
+        let states = detail.skills.map { (skill: $0, state: container.securityScanState(for: $0.id)) }
+        let loadedReports = states.compactMap { item -> (DetailViewModel.DetailSkill, SecurityScanReportViewData)? in
+            if case .loaded(let report) = item.state {
+                return (item.skill, report)
+            }
+            return nil
+        }
+        let flaggedSkill = loadedReports.first { $0.1.warningCount > 0 || $0.1.isReviewRequired }?.0
+        let totalWarnings = loadedReports.reduce(0) { $0 + $1.1.warningCount }
+
+        if totalWarnings > 0 {
+            HStack(spacing: 8) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(AppTheme.statusWarning(for: theme))
+                Text(t("security.scan.group.warnings", totalWarnings))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(AppTheme.textPrimary(for: theme))
+                Spacer(minLength: 0)
+                if let flaggedSkill {
+                    Button {
+                        screenState.detailShowsGroupOverviewByGroup[groupId] = false
+                        screenState.detailSkillIdByGroup[groupId] = flaggedSkill.id
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(t("security.scan.group.inspect_skill"))
+                                .font(.system(size: 11, weight: .semibold))
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .foregroundStyle(AppTheme.brand(for: accent, in: theme))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(AppTheme.documentBlock(for: theme))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
     private func detailSkillOverview(groupId: String, skill: DetailViewModel.DetailSkill) -> some View {
         let isDocumentLoading = screenState.pendingDetailDocumentIdBySkill[skill.id] != nil
         let selectedSkillDocument = selectedDocument(for: skill)
         _ = screenState.detailDocumentLoadRevision
 
         return VStack(alignment: .leading, spacing: 12) {
+            detailNoteSection(sourceId: groupId, leafId: skill.id)
+            securityReviewSection(groupId: groupId, leafId: skill.id)
             VStack(alignment: .leading, spacing: 10) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -350,7 +509,57 @@ struct DetailScreen: View {
                         detailDocumentLoadingPlaceholder()
                     } else if let document = selectedSkillDocument {
                         if let resolvedDocument = resolvedSkillDocument(sourceId: groupId, document: document) {
-                            detailDocumentContent(document: resolvedDocument)
+                            if container.isEditing(resolvedDocument) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    TextEditor(text: Binding(
+                                        get: { container.editingDraft(for: resolvedDocument) },
+                                        set: { container.updateEditingDraft($0) }
+                                    ))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .frame(minHeight: 280)
+                                    .textSelection(.enabled)
+
+                                    HStack {
+                                        if let error = screenState.editingDocumentError {
+                                            Text(error)
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(Color.red)
+                                                .lineLimit(2)
+                                        }
+                                        Spacer()
+                                        Button(t("detail.document.discard")) {
+                                            container.discardEditing()
+                                        }
+                                        .disabled(screenState.isSavingDocument)
+                                        Button(t("detail.document.save")) {
+                                            Task {
+                                                await container.saveEditingDocument(
+                                                    sourceId: groupId,
+                                                    leafId: skill.id,
+                                                    document: resolvedDocument
+                                                )
+                                            }
+                                        }
+                                        .keyboardShortcut("s", modifiers: .command)
+                                        .disabled(screenState.isSavingDocument)
+                                    }
+                                }
+                            } else {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    detailDocumentContent(document: resolvedDocument)
+                                    if resolvedDocument.isEditable {
+                                        Button(t("detail.document.edit")) {
+                                            container.beginEditing(resolvedDocument)
+                                        }
+                                        .keyboardShortcut("e", modifiers: .command)
+                                        .disabled(screenState.isSavingDocument)
+                                    } else if let reason = resolvedDocument.readOnlyReason {
+                                        Text(reason)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                                    }
+                                }
+                            }
                         } else {
                             detailDocumentLoadingPlaceholder()
                         }
@@ -374,6 +583,45 @@ struct DetailScreen: View {
                 renderCacheKey: selectedSkillDocument.renderCacheKey
             )
         }
+    }
+
+    private func detailNoteSection(sourceId: String, leafId: String? = nil) -> some View {
+        let key = leafId.map { "skill:\(sourceId)\u{0}\($0)" } ?? "source:\(sourceId)"
+        let persistedNote = container.privateNote(sourceId: sourceId, leafId: leafId)
+        return DetailResizableNoteSection(
+            noteKey: key,
+            title: t(leafId == nil ? "detail.note.group_title" : "detail.note.skill_title"),
+            placeholder: t("detail.note.placeholder"),
+            saveTitle: t("detail.note.save"),
+            savedTitle: t("configuration.status.saved"),
+            persistedText: persistedNote,
+            draft: Binding(
+                get: {
+                    if noteKey != key { return persistedNote }
+                    return noteDraft
+                },
+                set: {
+                    noteKey = key
+                    noteDraft = String($0.prefix(4_000))
+                }
+            ),
+            theme: theme,
+            accent: accent,
+            onSyncKey: {
+                guard noteKey != key else { return }
+                noteKey = key
+                noteDraft = persistedNote
+            },
+            onSave: { value in
+                let saved = container.savePrivateNote(value, sourceId: sourceId, leafId: leafId)
+                if saved {
+                    let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    noteKey = key
+                    noteDraft = normalized
+                }
+                return saved
+            }
+        )
     }
 
     private func detailContentCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -568,10 +816,6 @@ struct DetailScreen: View {
         .frame(height: detailHeaderMetaSize + 4, alignment: .leading)
     }
 
-    private func detailSkillVersionRow(_ version: String?) -> some View {
-        detailInfoRow(version: version, documentContent: nil, fontSize: detailHeaderMetaSize)
-    }
-
     private var emptyStats: GroupCardStats {
         .init(downloadCount: nil, starCount: nil, githubURL: nil, localPath: nil)
     }
@@ -594,7 +838,8 @@ struct DetailScreen: View {
     private func detailGroupListRow(
         groupId: String,
         detail: DetailViewModel?,
-        fallbackRow: SourceRow?
+        fallbackRow: SourceRow?,
+        isConfigurationReadOnly: Bool
     ) -> some View {
         let isSelected = isShowingGroupOverview(groupId)
         return HStack(spacing: 10) {
@@ -611,7 +856,10 @@ struct DetailScreen: View {
 
             Spacer(minLength: 10)
 
-            detailToggleButton(selection: detail?.skillSelection ?? .empty) {
+            detailToggleButton(
+                selection: detail?.skillSelection ?? .empty,
+                isDisabled: isConfigurationReadOnly
+            ) {
                 Task { await container.toggleAllSkills(sourceId: groupId) }
             }
         }
@@ -632,7 +880,11 @@ struct DetailScreen: View {
         .frame(height: DetailSidebarLayout.skillDividerHeight)
     }
 
-    private func detailSkillListRow(groupId: String, skill: DetailViewModel.DetailSkill) -> some View {
+    private func detailSkillListRow(
+        groupId: String,
+        skill: DetailViewModel.DetailSkill,
+        isConfigurationReadOnly: Bool
+    ) -> some View {
         let isPending = screenState.pendingDetailSkillIdByGroup[groupId] == skill.id
         let isSelected = DetailRouteBootstrap.isSidebarSkillSelected(
             state: screenState,
@@ -640,12 +892,24 @@ struct DetailScreen: View {
             skillId: skill.id
         )
 
+        let skillNote = container.privateNote(sourceId: groupId, leafId: skill.id)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(skill.title)
-                    .font(.system(size: detailSidebarTitleSize, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? AppTheme.brand(for: accent, in: theme) : AppTheme.textPrimary(for: theme))
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(skill.title)
+                        .font(.system(size: detailSidebarTitleSize, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? AppTheme.brand(for: accent, in: theme) : AppTheme.textPrimary(for: theme))
+                        .lineLimit(1)
+
+                    if !skillNote.isEmpty {
+                        Image(systemName: "note.text")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(AppTheme.textMuted(for: theme).opacity(0.85))
+                            .help(skillNote)
+                    }
+                }
 
                 detailInfoRow(version: skill.version, documentContent: skill.documentContent, fontSize: detailSidebarMetaSize)
             }
@@ -665,11 +929,12 @@ struct DetailScreen: View {
                     .contentShape(RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain)
+            .disabled(isConfigurationReadOnly)
             .desktopMotionChip(
                 kind: .switch,
                 theme: theme,
                 accent: accent,
-                isEnabled: true,
+                isEnabled: !isConfigurationReadOnly,
                 isSelected: skill.isEnabled
             )
         }
@@ -717,12 +982,6 @@ struct DetailScreen: View {
                 .foregroundStyle(AppTheme.textMuted(for: theme))
                 .lineLimit(1)
         }
-    }
-
-    private func formattedStarCount(_ value: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: value)) ?? String(value)
     }
 
     private func formattedCount(_ value: Int) -> String {
@@ -813,7 +1072,12 @@ struct DetailScreen: View {
         }
     }
 
-    private func detailAgentRail(groupId: String, detail: DetailViewModel?, isLoading: Bool = false) -> some View {
+    private func detailAgentRail(
+        groupId: String,
+        detail: DetailViewModel?,
+        isLoading: Bool = false,
+        isConfigurationReadOnly: Bool
+    ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(t("common.section.agents"))
                 .font(.system(size: 10, weight: .semibold))
@@ -822,7 +1086,11 @@ struct DetailScreen: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    detailToggleButton(selection: detail?.targetSelection ?? .empty, isLoading: isLoading) {
+                    detailToggleButton(
+                        selection: detail?.targetSelection ?? .empty,
+                        isLoading: isLoading,
+                        isDisabled: isConfigurationReadOnly
+                    ) {
                         Task { await container.toggleAllTargets(sourceId: groupId) }
                     }
 
@@ -868,11 +1136,12 @@ struct DetailScreen: View {
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                         }
                         .buttonStyle(.plain)
+                        .disabled(isConfigurationReadOnly)
                         .desktopMotionChip(
                             kind: .pill,
                             theme: theme,
                             accent: accent,
-                            isEnabled: true,
+                            isEnabled: !isConfigurationReadOnly,
                             isSelected: target.isEnabled
                         )
                     }
@@ -1044,7 +1313,7 @@ struct DetailScreen: View {
 
     @ViewBuilder
     private func detailDocumentContent(document: DetailViewModel.DocumentTab) -> some View {
-        if document.path.lowercased().hasSuffix(".md") {
+        if document.isMarkdown || document.isYAML {
             MarkdownDocumentView(model: .init(document: document), theme: theme)
                 .equatable()
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1098,11 +1367,6 @@ struct DetailScreen: View {
 
     private func detailIndicatorFrame(itemId: String?, detail: DetailViewModel?) -> CGRect? {
         DetailSidebarLayout.indicatorFrame(itemId: itemId, skillIds: detail?.skills.map(\.id) ?? [])
-    }
-
-    private func detailSkillIndex(from itemId: String, detail: DetailViewModel) -> Int {
-        let skillId = itemId.replacingOccurrences(of: "skill:", with: "")
-        return detail.skills.firstIndex(where: { $0.id == skillId }) ?? 0
     }
 
     private func openPath(_ path: String) {
@@ -1212,6 +1476,10 @@ struct DetailScreen: View {
            (item.isSkillRoot || item.isSkillDocument) {
             expandTreePath(groupId: groupId, itemId: item.id, detail: detail)
             scheduleSkillSelection(groupId: groupId, skill: skill)
+            if item.isSkillDocument,
+               let document = skill.documents.first(where: { $0.path == item.path }) {
+                scheduleSkillDocumentSelection(skillId: skill.id, documentId: document.id)
+            }
             return
         }
 
@@ -1345,12 +1613,6 @@ struct DetailScreen: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func detailLoadingBlock(width: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: 5)
-            .fill(AppTheme.toolbarButtonBackground(for: theme))
-            .frame(width: width, height: 10)
-    }
-
     private func placeholderLineWidth(for index: Int) -> CGFloat {
         let widths: [CGFloat] = [520, 460, 560, 430, 540, 390]
         return widths[index % widths.count]
@@ -1383,7 +1645,12 @@ struct DetailScreen: View {
         return sourceId
     }
 
-    private func detailToggleButton(selection: SelectionState, isLoading: Bool = false, action: @escaping () -> Void) -> some View {
+    private func detailToggleButton(
+        selection: SelectionState,
+        isLoading: Bool = false,
+        isDisabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             Group {
                 if isLoading {
@@ -1408,9 +1675,10 @@ struct DetailScreen: View {
             kind: .switch,
             theme: theme,
             accent: accent,
-            isEnabled: !isLoading,
+            isEnabled: !isLoading && !isDisabled,
             isSelected: selection == .full
         )
+        .disabled(isLoading || isDisabled)
     }
 
     private func detailSwitchLabel(_ selection: SelectionState) -> String {
@@ -1699,4 +1967,393 @@ enum DetailLoadingLayout {
     static let groupDocumentLineCount = 10
     static let skillDocumentTabPlaceholderWidths: [CGFloat] = [92, 84, 106]
     static let skillDocumentLineCount = 12
+}
+
+private struct DetailResizableNoteSection: View {
+    let noteKey: String
+    let title: String
+    let placeholder: String
+    let saveTitle: String
+    let savedTitle: String
+    let persistedText: String
+    @Binding var draft: String
+    let theme: DesktopThemeMode
+    let accent: DesktopAccentColor
+    let onSyncKey: () -> Void
+    let onSave: (String) -> Bool
+
+    @State private var editorHeight: CGFloat = 76
+    @State private var dragStartHeight: CGFloat?
+    @State private var isHoveringHandle = false
+    @State private var hasPushedResizeCursor = false
+    @State private var justSaved = false
+    @State private var savedFeedbackTask: Task<Void, Never>?
+
+    private var isDirty: Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            != persistedText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 6) {
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+                    .textCase(.uppercase)
+
+                Spacer(minLength: 8)
+
+                if isDirty {
+                    Button {
+                        if onSave(draft) {
+                            showSavedFeedback()
+                        }
+                    } label: {
+                        Text(saveTitle)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(AppTheme.pageBackground(for: theme))
+                            .padding(.horizontal, 9)
+                            .frame(height: 20)
+                            .background(AppTheme.brand(for: accent, in: theme))
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else if justSaved {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(savedTitle)
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .foregroundStyle(AppTheme.statusSuccess(for: theme))
+                    .transition(.opacity)
+                }
+            }
+            .frame(minHeight: 20)
+
+            VStack(alignment: .leading, spacing: 4) {
+                ZStack(alignment: .topLeading) {
+                    if draft.isEmpty {
+                        Text(placeholder)
+                            .font(.system(size: 12))
+                            .foregroundStyle(AppTheme.textMuted(for: theme).opacity(0.55))
+                            .padding(.top, 2)
+                            .padding(.leading, 5)
+                            .allowsHitTesting(false)
+                    }
+                    TextEditor(text: $draft)
+                        .font(.system(size: 12))
+                        .foregroundStyle(AppTheme.textPrimary(for: theme))
+                        .scrollContentBackground(.hidden)
+                        .background(Color.clear)
+                        .frame(height: editorHeight)
+                }
+
+                HStack {
+                    Spacer(minLength: 0)
+                    Capsule()
+                        .fill(
+                            AppTheme.textMuted(for: theme).opacity(
+                                (isHoveringHandle || dragStartHeight != nil) ? 0.55 : 0.22
+                            )
+                        )
+                        .frame(width: 30, height: 3)
+                    Spacer(minLength: 0)
+                }
+                .frame(height: 10)
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    isHoveringHandle = hovering
+                    updateResizeCursor(active: hovering || dragStartHeight != nil)
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                        .onChanged { value in
+                            let start = dragStartHeight ?? editorHeight
+                            if dragStartHeight == nil {
+                                dragStartHeight = start
+                                updateResizeCursor(active: true)
+                            }
+                            editorHeight = min(320, max(56, start + value.translation.height))
+                        }
+                        .onEnded { _ in
+                            dragStartHeight = nil
+                            updateResizeCursor(active: isHoveringHandle)
+                        }
+                )
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(AppTheme.documentBlock(for: theme))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onAppear {
+            onSyncKey()
+        }
+        .onChange(of: noteKey) { _, _ in
+            justSaved = false
+            onSyncKey()
+        }
+        .onDisappear {
+            savedFeedbackTask?.cancel()
+            updateResizeCursor(active: false)
+        }
+    }
+
+    private func showSavedFeedback() {
+        savedFeedbackTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.15)) {
+            justSaved = true
+        }
+        savedFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                justSaved = false
+            }
+        }
+    }
+
+    private func updateResizeCursor(active: Bool) {
+        if active && !hasPushedResizeCursor {
+            NSCursor.resizeUpDown.push()
+            hasPushedResizeCursor = true
+        } else if !active && hasPushedResizeCursor {
+            NSCursor.pop()
+            hasPushedResizeCursor = false
+        }
+    }
+}
+
+private struct DetailSecurityReviewSection: View {
+    let groupId: String
+    let leafId: String
+    let scanState: SecurityScanViewState
+    let theme: DesktopThemeMode
+    let accent: DesktopAccentColor
+    let locale: Locale
+    let onRetry: () -> Void
+
+    @State private var isExpanded = false
+
+    private func t(_ key: String, _ arguments: CVarArg...) -> String {
+        L10n.string(key, locale: locale, arguments: arguments)
+    }
+
+    private func warningCount(for report: SecurityScanReportViewData) -> Int {
+        max(report.warningCount, report.findings.filter { $0.level == "warning" }.count)
+    }
+
+    private func noteCount(for report: SecurityScanReportViewData) -> Int {
+        max(report.noteCount, report.findings.filter { $0.level != "warning" }.count)
+    }
+
+    private func requiresAttention(for report: SecurityScanReportViewData) -> Bool {
+        warningCount(for: report) > 0 || report.isReviewRequired || report.coverage == "partial"
+    }
+
+    private var canExpand: Bool {
+        switch scanState {
+        case .loaded, .failed:
+            return true
+        case .loading, .unavailable:
+            return false
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    guard canExpand else { return }
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        leadingStatusIcon
+
+                        Text(t("security.scan.title"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(AppTheme.textPrimary(for: theme))
+
+                        statusBadgeOrText
+
+                        Spacer(minLength: 8)
+
+                        if canExpand {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(AppTheme.textMuted(for: theme))
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canExpand)
+
+                if case .failed = scanState {
+                    Button(t("security.scan.retry"), action: onRetry)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(AppTheme.brand(for: accent, in: theme))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            if isExpanded {
+                expandedContent
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.documentBlock(for: theme))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .onChange(of: leafId) { _, _ in
+            isExpanded = false
+        }
+    }
+
+    @ViewBuilder
+    private var leadingStatusIcon: some View {
+        switch scanState {
+        case .loading:
+            ProgressView()
+                .controlSize(.mini)
+                .frame(width: 14, height: 14)
+        case .loaded(let report):
+            if !requiresAttention(for: report) {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(AppTheme.statusSuccess(for: theme))
+            } else {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(AppTheme.statusWarning(for: theme))
+            }
+        case .failed, .unavailable:
+            Image(systemName: "shield")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(AppTheme.textMuted(for: theme))
+        }
+    }
+
+    @ViewBuilder
+    private var statusBadgeOrText: some View {
+        switch scanState {
+        case .loading:
+            Text(t("security.scan.scanning_short"))
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(AppTheme.textMuted(for: theme))
+        case .unavailable:
+            Text(t("security.scan.unavailable"))
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(AppTheme.textMuted(for: theme))
+        case .failed:
+            Text(t("security.scan.unavailable"))
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(AppTheme.statusWarning(for: theme))
+        case .loaded(let report):
+            let warnings = warningCount(for: report)
+            let notes = noteCount(for: report)
+            if !requiresAttention(for: report) {
+                HStack(spacing: 5) {
+                    Text(t("security.scan.clean"))
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(AppTheme.textMuted(for: theme))
+                    if notes > 0 {
+                        Text("·")
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                        Text(t("security.scan.note_count", "\(notes)"))
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                    }
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Text(warnings > 0 ? t("security.scan.warning_count", "\(warnings)") : t("security.scan.partial"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(AppTheme.statusWarning(for: theme))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(AppTheme.statusWarning(for: theme).opacity(theme == .dark ? 0.18 : 0.11))
+                        .clipShape(Capsule())
+                    if notes > 0 {
+                        Text(t("security.scan.note_count", "\(notes)"))
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var expandedContent: some View {
+        switch scanState {
+        case .failed(let message):
+            Text(message)
+                .font(.system(size: 11))
+                .foregroundStyle(AppTheme.textMuted(for: theme))
+                .fixedSize(horizontal: false, vertical: true)
+        case .loaded(let report):
+            if report.findings.isEmpty {
+                Text(t("security.scan.clean_detail"))
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(report.findings) { finding in
+                        let isWarning = finding.level == "warning"
+                        let pillTint = isWarning
+                            ? AppTheme.statusWarning(for: theme)
+                            : AppTheme.textMuted(for: theme)
+                        let pillBackground = isWarning
+                            ? AppTheme.statusWarning(for: theme).opacity(theme == .dark ? 0.18 : 0.11)
+                            : AppTheme.textMuted(for: theme).opacity(theme == .dark ? 0.16 : 0.10)
+                        let location = finding.line > 0 ? "\(finding.file):\(finding.line)" : finding.file
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(SecurityFindingKindLocalizer.localizedLabel(for: finding.kind, locale: locale))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(pillTint)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(pillBackground)
+                                    .clipShape(Capsule())
+                                Text(location)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(AppTheme.textMuted(for: theme))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            if !finding.snippet.isEmpty {
+                                Text(finding.snippet)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(AppTheme.textPrimary(for: theme))
+                                    .lineLimit(2)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(AppTheme.pageBackground(for: theme))
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                }
+            }
+        case .loading, .unavailable:
+            EmptyView()
+        }
+    }
 }

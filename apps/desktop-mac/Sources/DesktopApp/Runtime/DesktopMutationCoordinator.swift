@@ -18,7 +18,7 @@ struct RenameSourceMutationResult: Equatable {
 }
 
 @MainActor
-final class DesktopMutationCoordinator {
+final class DesktopMutationCoordinator: DesktopSourceApplying {
     private let commandFacade: any DesktopSourceMutationCommanding
 
     init(commandFacade: any DesktopSourceMutationCommanding) {
@@ -38,7 +38,7 @@ final class DesktopMutationCoordinator {
             return .missingSelection
         }
 
-        let response = try await commandFacade.updateSources([normalizedSourceId])
+        let response = try await commandFacade.updateSources([normalizedSourceId], onProgress: nil)
         return .submitted(sourceId: normalizedSourceId, response: response)
     }
 
@@ -58,6 +58,26 @@ final class DesktopMutationCoordinator {
             originalDisplayName: resolvedOriginal,
             isResetToOriginal: payload["isResetToOriginal"] as? Bool ?? false
         )
+    }
+
+    func apply(
+        sourceId: String,
+        scope: ProjectScopeSelection,
+        selectedLeafIds: [String],
+        enabledTargets: [String],
+        expectedUpdatedAt: String?
+    ) async throws -> BridgeResponse {
+        let response = try await commandFacade.apply(
+            sourceId: sourceId,
+            scope: scope,
+            selectedLeafIds: selectedLeafIds,
+            enabledTargets: enabledTargets,
+            expectedUpdatedAt: expectedUpdatedAt
+        )
+        guard response.ok else {
+            throw BridgeClientError.commandFailed(commandFailedMessage(from: response), response: response)
+        }
+        return response
     }
 
     private static func successPayload(_ response: BridgeResponse) -> [String: Any] {

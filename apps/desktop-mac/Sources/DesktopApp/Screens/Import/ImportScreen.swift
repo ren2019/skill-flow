@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct ImportScreen: View {
@@ -9,6 +10,7 @@ struct ImportScreen: View {
     let gridFrameWidth: CGFloat
     let theme: DesktopThemeMode
     let accent: DesktopAccentColor
+    let onChooseLocalDirectory: (() -> Void)?
 
     init(
         container: ImportScreenContainer,
@@ -16,7 +18,8 @@ struct ImportScreen: View {
         gridColumnCount: Int,
         gridFrameWidth: CGFloat,
         theme: DesktopThemeMode,
-        accent: DesktopAccentColor
+        accent: DesktopAccentColor,
+        onChooseLocalDirectory: (() -> Void)? = nil
     ) {
         self.container = container
         self.screenState = screenState
@@ -24,6 +27,7 @@ struct ImportScreen: View {
         self.gridFrameWidth = gridFrameWidth
         self.theme = theme
         self.accent = accent
+        self.onChooseLocalDirectory = onChooseLocalDirectory
     }
 
     var body: some View {
@@ -32,31 +36,344 @@ struct ImportScreen: View {
         let submittedQuery = snapshot?.submittedQuery ?? ""
         let searchPhase = snapshot?.searchPhase ?? .idle
         let importPhases = snapshot?.importPhases ?? [:]
+        let isLocalScanMode = submittedQuery.isEmpty && container.importPageMode == .localScan
+        let totalVisibleItemCount = displayedCards.count
 
-        return Group {
-            if Self.usesCenteredStandaloneState(searchPhase: searchPhase, cardCount: displayedCards.count) {
-                centeredStateContent(searchPhase: searchPhase, submittedQuery: submittedQuery)
+        return ZStack {
+            Group {
+                if !isLocalScanMode && Self.usesCenteredStandaloneState(searchPhase: searchPhase, cardCount: totalVisibleItemCount) {
+                    centeredStateContent(
+                        searchPhase: searchPhase,
+                        submittedQuery: submittedQuery,
+                        isLocalScanMode: false
+                    )
                     .padding(16)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        contentBody(cards: displayedCards, importPhases: importPhases)
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 16) {
+                            if isLocalScanMode {
+                                localDiscoveryHeaderBar(
+                                    cards: displayedCards,
+                                    isScanning: {
+                                        if case .loading = searchPhase { return true }
+                                        return false
+                                    }()
+                                )
+                            }
+
+                            if isLocalScanMode && Self.usesCenteredStandaloneState(searchPhase: searchPhase, cardCount: totalVisibleItemCount) {
+                                centeredStateContent(
+                                    searchPhase: searchPhase,
+                                    submittedQuery: submittedQuery,
+                                    isLocalScanMode: true
+                                )
+                                .frame(maxWidth: .infinity, minHeight: 260, alignment: .center)
+                            } else if !displayedCards.isEmpty {
+                                contentBody(
+                                    cards: displayedCards,
+                                    importPhases: importPhases,
+                                    isLocalScanMode: isLocalScanMode
+                                )
+                            }
+                        }
+                        .padding(16)
                     }
-                    .padding(16)
+                    .scrollIndicators(.never)
                 }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let card = container.securityReviewCard {
+                ZStack {
+                    Color.black.opacity(theme == .dark ? 0.35 : 0.18)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            container.cancelSecurityReview()
+                        }
+
+                    securityReviewDialog(card)
+                        .frame(maxWidth: 460)
+                        .shadow(color: AppTheme.softShadow(for: theme), radius: 18, y: 8)
+                }
+                .transition(.opacity)
+                .zIndex(60)
             }
         }
     }
 
+    private func localDiscoveryHeaderBar(cards: [ImportViewModel.Card], isScanning: Bool) -> some View {
+        let actionableCards = cards.filter {
+            !$0.isInstalledLocally && !$0.requiresLocalVariantSelection && $0.securityScan?.requiresReview != true
+        }
+        let isCompactHeader = gridFrameWidth < 460
+        let titleBlock = VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(t("import.local.discovery.title"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(AppTheme.textPrimary(for: theme))
+                    .lineLimit(1)
+                if !cards.isEmpty {
+                    Text("\(cards.count)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(AppTheme.brand(for: accent, in: theme))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(AppTheme.brand(for: accent, in: theme).opacity(theme == .dark ? 0.22 : 0.12))
+                        .clipShape(Capsule())
+                }
+            }
+            Text(t("import.local.discovery.subtitle"))
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(AppTheme.textMuted(for: theme))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        let actionsBlock = HStack(spacing: 8) {
+            if actionableCards.count > 1 {
+                Button {
+                    Task {
+                        for card in actionableCards {
+                            await container.handleImportAction(for: card)
+                        }
+                    }
+                } label: {
+                    Text(t("import.local.discovery.manage_all", actionableCards.count))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(AppTheme.pageBackground(for: theme))
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(AppTheme.brand(for: accent, in: theme))
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(t("import.local.discovery.manage_help"))
+            }
+
+            if let onChooseLocalDirectory {
+                Button(action: onChooseLocalDirectory) {
+                    HStack(spacing: 5) {
+                        actionIcon(.importLocal, size: 12)
+                            .foregroundStyle(AppTheme.textPrimary(for: theme))
+                        Text(t("import.local.choose_folder"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AppTheme.textPrimary(for: theme))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(AppTheme.toolbarButtonBackground(for: theme))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+                    }
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(t("import.local.button.help"))
+            }
+
+            Button {
+                Task { await container.rescanLocalDiscovery() }
+            } label: {
+                Group {
+                    if isScanning {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .background(AppTheme.toolbarButtonBackground(for: theme))
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(isScanning)
+            .help(t("import.local.rescan_help"))
+        }
+
+        return HStack {
+            Spacer(minLength: 0)
+            Group {
+                if isCompactHeader {
+                    VStack(alignment: .leading, spacing: 8) {
+                        titleBlock
+                        actionsBlock
+                    }
+                } else {
+                    HStack(alignment: .center, spacing: 10) {
+                        titleBlock
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        actionsBlock
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(AppTheme.surface(for: theme))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+            }
+            .frame(maxWidth: gridFrameWidth, alignment: .leading)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func securityReviewDialog(_ card: ImportViewModel.Card) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(AppTheme.statusWarning(for: theme))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("security.scan.title"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(AppTheme.textPrimary(for: theme))
+                    Text(card.title)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(AppTheme.textMuted(for: theme))
+                        .lineLimit(1)
+                }
+            }
+
+            if let scan = card.securityScan {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text(t("security.scan.warning_count", "\(scan.warningCount)"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(AppTheme.statusWarning(for: theme))
+                        if scan.coverage == "partial" {
+                            Text("·")
+                                .foregroundStyle(AppTheme.textMuted(for: theme))
+                            Text(t("security.scan.partial"))
+                                .font(.system(size: 11, weight: .regular))
+                                .foregroundStyle(AppTheme.textMuted(for: theme))
+                        }
+                    }
+
+                    let warningFindings = scan.findings.filter { $0.level == "warning" }
+                    let displayFindings = warningFindings.isEmpty && scan.coverage == "partial"
+                        ? scan.findings
+                        : warningFindings
+                    if displayFindings.isEmpty {
+                        Text(t("security.scan.review_hint"))
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(displayFindings.prefix(5)) { finding in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(SecurityFindingKindLocalizer.localizedLabel(for: finding.kind, locale: locale))
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(AppTheme.statusWarning(for: theme))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(AppTheme.statusWarning(for: theme).opacity(theme == .dark ? 0.20 : 0.14))
+                                                .clipShape(Capsule())
+                                            Text(finding.line > 0 ? "\(finding.file):\(finding.line)" : finding.file)
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(AppTheme.textMuted(for: theme))
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+                                        if !finding.snippet.isEmpty {
+                                            Text(finding.snippet)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(AppTheme.textPrimary(for: theme))
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                if scan.warningCount > displayFindings.prefix(5).count {
+                                    Text(t("security.scan.more_findings", scan.warningCount - displayFindings.prefix(5).count))
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(AppTheme.textMuted(for: theme))
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 180)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(AppTheme.pageBackground(for: theme))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+
+                Button(t("security.scan.cancel")) {
+                    container.cancelSecurityReview()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(AppTheme.textMuted(for: theme))
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background(AppTheme.toolbarButtonBackground(for: theme))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                Button(t("security.scan.continue")) {
+                    Task { await container.continueSecurityReview() }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(AppTheme.pageBackground(for: theme))
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background(AppTheme.brand(for: accent, in: theme))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(18)
+        .background(AppTheme.surface(for: theme))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+        }
+    }
+
     @ViewBuilder
-    private func centeredStateContent(searchPhase: ImportLoadPhase, submittedQuery: String) -> some View {
+    private func centeredStateContent(
+        searchPhase: ImportLoadPhase,
+        submittedQuery: String,
+        isLocalScanMode: Bool
+    ) -> some View {
         if Self.loadingPresentationStyle(searchPhase: searchPhase, cardCount: 0) == .spinner {
             importLoadingIndicator
         } else if case .failed(let message) = searchPhase {
             emptyState(
                 title: t("import.failed.title"),
                 subtitle: message.resolve(locale: locale),
+                chromed: Self.usesChromedEmptyState(searchPhase: searchPhase, cardCount: 0)
+            )
+        } else if isLocalScanMode {
+            emptyState(
+                title: t("import.empty.local_scan.title"),
+                subtitle: t("import.empty.local_scan.subtitle"),
                 chromed: Self.usesChromedEmptyState(searchPhase: searchPhase, cardCount: 0)
             )
         } else {
@@ -89,24 +406,201 @@ struct ImportScreen: View {
     @ViewBuilder
     private func contentBody(
         cards: [ImportViewModel.Card],
-        importPhases: [String: GroupOperationQueue.Phase]
+        importPhases: [String: GroupOperationQueue.Phase],
+        isLocalScanMode: Bool = false
     ) -> some View {
         HStack {
             Spacer(minLength: 0)
             LazyVGrid(columns: gridColumns, spacing: 12) {
                 ForEach(cards) { card in
-                    importCard(card, phase: importPhases[card.id])
-                        .task(id: Self.skillDetailsPrefetchTaskKey(for: card)) {
-                            guard Self.needsSkillDetailsPrefetch(for: card) else {
-                                return
+                    if isLocalScanMode {
+                        localDiscoveryCard(card, phase: importPhases[card.id])
+                    } else {
+                        importCard(card, phase: importPhases[card.id])
+                            .task(id: Self.skillDetailsPrefetchTaskKey(for: card)) {
+                                guard Self.needsSkillDetailsPrefetch(for: card) else {
+                                    return
+                                }
+                                await container.prefetchGroupSkillDetailsIfNeeded(card.id)
                             }
-                            await container.prefetchGroupSkillDetailsIfNeeded(card.id)
-                        }
+                    }
                 }
             }
             .frame(maxWidth: gridFrameWidth, alignment: .center)
             Spacer(minLength: 0)
         }
+    }
+
+    private func localDiscoveryCard(
+        _ card: ImportViewModel.Card,
+        phase: GroupOperationQueue.Phase?
+    ) -> some View {
+        let isQueued = phase == .queued
+        let isRunning = phase == .running
+        let matchedCandidates = container.matchingExternalCandidates(for: card)
+        let observedTargetIds: [String] = {
+            let fromCandidates = Array(Set(matchedCandidates.flatMap(\.observedTargets))).sorted()
+            if !fromCandidates.isEmpty {
+                return fromCandidates
+            }
+            return card.targets.filter(\.selectedByDefault).map(\.id)
+        }()
+        let allPaths: [String] = {
+            let candidatePaths = matchedCandidates.map(\.path)
+            if !candidatePaths.isEmpty {
+                return Array(NSOrderedSet(array: candidatePaths)) as? [String] ?? candidatePaths
+            }
+            return card.locator.isEmpty ? [] : [card.locator]
+        }()
+        let primaryPath = matchedCandidates.flatMap(\.sharedRoots).first ?? allPaths.first
+        let descriptionText = matchedCandidates.first?.description.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            ?? card.skills.first?.summary.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let showsVersionChoice = card.localValidationStatus != nil
+            && (card.localChoices.count > 1 || card.localValidationStatus == "version-conflict")
+        let pathMetaLine: String? = primaryPath.map { path in
+            let abbreviated = Self.abbreviateHomePath(path)
+            return allPaths.count > 1
+                ? t("import.local.discovery.multi_paths", allPaths.count, abbreviated)
+                : abbreviated
+        }
+        let pathHelpText: String? = allPaths.isEmpty
+            ? nil
+            : allPaths.map(Self.abbreviateHomePath).joined(separator: "\n")
+
+        let cardModel = GroupCardModel(
+            id: card.id,
+            title: card.title,
+            byline: descriptionText,
+            headerMetaLine: pathMetaLine,
+            groupPath: primaryPath,
+            sourceKind: "local-discovery",
+            sourceLocator: card.locator,
+            isPinned: false,
+            health: card.securityScan?.requiresReview == true ? "PARTIAL" : "DISCOVER",
+            warningCount: card.securityScan?.warningCount ?? 0,
+            errorCount: 0,
+            skillSelection: card.skills.isEmpty ? .empty : .full,
+            targetSelection: observedTargetIds.isEmpty ? .empty : .full,
+            stats: GroupCardStats(
+                downloadCount: nil,
+                starCount: nil,
+                githubURL: nil,
+                localPath: primaryPath
+            ),
+            skillsLoading: card.skillsLoading,
+            targetsLoading: false,
+            skills: card.skills.map { skill in
+                GroupCardSkill(
+                    id: skill.id,
+                    label: skill.title,
+                    description: skill.summary,
+                    isEnabled: true,
+                    highlightQuery: skill.highlightQuery
+                )
+            },
+            targets: observedTargetIds.map { targetId in
+                GroupCardTarget(
+                    id: targetId,
+                    label: targetLabel(targetId),
+                    shortLabel: String(targetLabel(targetId).prefix(2)).uppercased(),
+                    isEnabled: true
+                )
+            },
+            saveState: container.configurationSaveState(for: card)
+        )
+
+        let isManageDisabled = card.isInstalledLocally
+            || (card.requiresLocalVariantSelection && container.selectedLocalChoice(for: card) == nil)
+        let actionTitle = card.isInstalledLocally
+            ? t("import.local.discovery.managed_badge")
+            : t("import.local.discovery.action.manage")
+
+        let footerConfig = SharedGroupCard.LocalDiscoveryFooterConfig(
+            isManaged: card.isInstalledLocally,
+            manageTitle: actionTitle,
+            manageHelpText: card.isInstalledLocally
+                ? t("import.local.discovery.managed_badge")
+                : t("import.local.discovery.manage_help"),
+            isManageDisabled: isManageDisabled,
+            statusText: showsVersionChoice ? t(Self.localValidationStatusTextKey(for: card.localValidationStatus)) : nil,
+            isConflict: card.localValidationStatus == "version-conflict",
+            versionChoices: showsVersionChoice
+                ? card.localChoices.map { choice in
+                    SharedGroupCard.LocalDiscoveryFooterConfig.VersionChoice(
+                        id: choice.id,
+                        title: localChoiceTitle(choice)
+                    )
+                }
+                : [],
+            selectedChoiceId: container.selectedLocalChoice(for: card)?.id ?? card.localChoices.first?.id,
+            showsLinkAction: !card.isInstalledLocally && !matchedCandidates.isEmpty,
+            showsIgnoreAction: !card.isInstalledLocally && !matchedCandidates.isEmpty
+        )
+
+        return SharedGroupCard(
+            card: cardModel,
+            theme: theme,
+            accent: accent,
+            displayMode: .localDiscovery,
+            clickPolicy: .importSearch,
+            skillsCollapsed: false,
+            isUpdating: isRunning,
+            isQueued: isQueued,
+            onOpen: nil,
+            onUpdate: {},
+            onTogglePinned: {},
+            onDelete: {},
+            onToggleSkill: { _, _ in },
+            onToggleAllSkills: {},
+            onToggleTarget: { _, _, _ in },
+            onToggleAllTargets: {},
+            actionButtonTitle: actionTitle,
+            actionButtonHelpText: card.isInstalledLocally
+                ? t("import.local.discovery.managed_badge")
+                : t("import.local.discovery.manage_help"),
+            actionButtonIcon: card.isInstalledLocally ? .checkmark : .import,
+            isActionButtonDisabled: isManageDisabled,
+            onActionButton: {
+                Task { await container.handleImportAction(for: card) }
+            },
+            onRetryConfiguration: {
+                container.retryConfiguration(for: card)
+            },
+            headerMetaHelpText: pathHelpText,
+            localDiscoveryFooter: footerConfig,
+            statusBadgeDetail: statusBadgeDetail(for: card),
+            onSelectLocalChoice: { choiceId in
+                container.setLocalChoice(choiceId, for: card)
+            },
+            onLocalLinkAction: {
+                Task { await container.observeExternalCandidates(matchedCandidates) }
+            },
+            onLocalIgnoreAction: {
+                container.ignoreExternalCandidates(matchedCandidates)
+            },
+            onInspectStatusBadge: (card.securityScan?.warningCount ?? 0) > 0
+                ? { container.openSecurityReview(for: card) }
+                : nil
+        )
+    }
+
+    private func statusBadgeDetail(for card: ImportViewModel.Card) -> SharedGroupCard.StatusBadgeDetail? {
+        guard let scan = card.securityScan, scan.warningCount > 0 else {
+            return nil
+        }
+        let warningFindings = scan.findings.filter { $0.level == "warning" }
+        let lines = warningFindings.prefix(3).map { finding in
+            SharedGroupCard.StatusBadgeDetail.FindingLine(
+                id: finding.id,
+                kindLabel: SecurityFindingKindLocalizer.localizedLabel(for: finding.kind, locale: locale),
+                location: finding.line > 0 ? "\(finding.file):\(finding.line)" : finding.file
+            )
+        }
+        return SharedGroupCard.StatusBadgeDetail(
+            kind: .security,
+            findings: lines,
+            isPartialCoverage: scan.coverage == "partial"
+        )
     }
 
     private func importCard(
@@ -148,7 +642,7 @@ struct ImportScreen: View {
                     activeImportDisabledReason: nil,
                     localized: { key in t(key) }
                 ),
-                actionButtonIcon: ActionIcon.import,
+                actionButtonIcon: Self.importActionIcon(for: card),
                 isActionButtonDisabled: Self.importActionIsDisabled(
                     for: card,
                     isAnotherImportRunning: false
@@ -158,6 +652,9 @@ struct ImportScreen: View {
                         await container.handleImportAction(for: card)
                     }
                 },
+                onRetryConfiguration: {
+                    container.retryConfiguration(for: card)
+                },
                 groupTagItems: [],
                 groupTagSuggestions: [],
                 canCreateGroupTag: false,
@@ -166,42 +663,13 @@ struct ImportScreen: View {
                 onDeleteGroupTag: nil,
                 onSelectGroupTag: nil,
                 recommendationBadgeItems: card.recommendationBadgeItems,
-                recommendationDescription: card.recommendationDescription
+                recommendationDescription: card.recommendationDescription,
+                statusBadgeDetail: statusBadgeDetail(for: card),
+                onInspectStatusBadge: (card.securityScan?.warningCount ?? 0) > 0
+                    ? { container.openSecurityReview(for: card) }
+                    : nil
             )
-
-            if card.localValidationStatus != nil, !card.localChoices.isEmpty {
-                localChoiceControl(for: card)
-            }
         }
-    }
-
-    private func localChoiceControl(for card: ImportViewModel.Card) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(t(Self.localValidationStatusTextKey(for: card.localValidationStatus)))
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(AppTheme.textMuted(for: theme))
-                .fixedSize(horizontal: false, vertical: true)
-
-            Picker("", selection: localChoiceSelection(for: card)) {
-                ForEach(card.localChoices) { choice in
-                    Text(localChoiceTitle(choice)).tag(choice.id)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-        }
-        .padding(.horizontal, 2)
-    }
-
-    private func localChoiceSelection(for card: ImportViewModel.Card) -> Binding<String> {
-        Binding(
-            get: {
-                container.selectedLocalChoice(for: card)?.id ?? card.localChoices.first?.id ?? "local"
-            },
-            set: { choiceId in
-                container.setLocalChoice(choiceId, for: card)
-            }
-        )
     }
 
     private func localChoiceTitle(_ choice: LocalImportChoice) -> String {
@@ -231,8 +699,8 @@ struct ImportScreen: View {
             sourceKind: "import-preview",
             sourceLocator: card.locator,
             isPinned: false,
-            health: "DISCOVER",
-            warningCount: 0,
+            health: card.securityScan?.requiresReview == true ? "PARTIAL" : "DISCOVER",
+            warningCount: card.securityScan?.warningCount ?? 0,
             errorCount: 0,
             skillSelection: importSelectionState(allIds: card.skills.map(\.id), selectedIds: Array(selectedSkillIds)),
             targetSelection: importSelectionState(allIds: card.targets.map(\.id), selectedIds: draft.enabledTargetIds),
@@ -261,7 +729,7 @@ struct ImportScreen: View {
                     isEnabled: enabledTargetIds.contains(target.id)
                 )
             },
-            saveState: SaveState(phase: .idle, detail: nil)
+            saveState: container.configurationSaveState(for: card)
         )
     }
 
@@ -292,6 +760,20 @@ struct ImportScreen: View {
             || card.preparationStatus == "preparing"
     }
 
+    static func importActionIcon(for card: ImportViewModel.Card) -> ActionIcon {
+        if card.isInstalledLocally {
+            return .checkmark
+        }
+        switch card.preparationStatus {
+        case "timeout":
+            return .timeout
+        case "failed", "stale":
+            return .failure
+        default:
+            return .import
+        }
+    }
+
     static func importActionTitle(
         for card: ImportViewModel.Card,
         localized: (String) -> String
@@ -305,7 +787,9 @@ struct ImportScreen: View {
         if card.preparationStatus == "preparing" {
             return localized("import.action.preparing")
         }
-        if card.preparationStatus == "failed" || card.preparationStatus == "stale" {
+        if card.preparationStatus == "failed"
+            || card.preparationStatus == "stale"
+            || card.preparationStatus == "timeout" {
             return localized("import.action.retry_prepare")
         }
         return nil
@@ -322,8 +806,26 @@ struct ImportScreen: View {
         return activeImportDisabledReason
     }
 
-    static func localValidationStatusTextKey(for _: String?) -> String {
-        "import.local.status.local_only"
+    static func localValidationStatusTextKey(for status: String?) -> String {
+        switch status {
+        case "version-conflict":
+            return "import.local.status.version_conflict"
+        case "valid":
+            return "import.local.status.matched_origin"
+        default:
+            return "import.local.status.local_only"
+        }
+    }
+
+    private static func abbreviateHomePath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        if path == home {
+            return "~"
+        }
+        if path.hasPrefix(home + "/") {
+            return "~" + String(path.dropFirst(home.count))
+        }
+        return path
     }
 
     private func emptyState(title: String, subtitle: String, chromed: Bool = true) -> some View {

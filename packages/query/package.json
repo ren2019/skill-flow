@@ -1,11 +1,14 @@
 {
   "name": "@skill-flow/query",
-  "version": "1.6.7",
+  "version": "1.8.2",
   "type": "module",
   "private": true,
   "main": "dist/index.js",
   "exports": {
     ".": "./dist/index.js",
+    "./fork-audit": "./dist/fork-audit.js",
+    "./codex-policy": "./dist/codex-policy.js",
+    "./codex-yaml": "./dist/codex-yaml.js",
     "./runtime": "./dist/runtime.js",
     "./workflow-service": "./dist/workflow-service.js",
     "./config-coordinator": "./dist/config-coordinator.js"
@@ -16,10 +19,10 @@
     "test:watch": "vitest --passWithNoTests"
   },
   "dependencies": {
-    "@skill-flow/core-engine": "1.6.7",
-    "@skill-flow/domain": "1.6.7",
-    "@skill-flow/integration": "1.6.7",
-    "@skill-flow/storage": "1.6.7"
+    "@skill-flow/core-engine": "1.8.2",
+    "@skill-flow/domain": "1.8.2",
+    "@skill-flow/integration": "1.8.2",
+    "@skill-flow/storage": "1.8.2"
   },
   "devDependencies": {
     "@types/node": "^25.5.0",

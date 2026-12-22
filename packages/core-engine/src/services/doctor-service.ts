@@ -1,6 +1,6 @@
 import path from "node:path";
 import fs from "node:fs/promises";
-import { createChannelAdapters } from "@skill-flow/integration/adapters/channel-adapters";
+import { createChannelAdapters, type ChannelAdapter } from "@skill-flow/integration/adapters/channel-adapters";
 import { getMergedTargetDefinitions } from "@skill-flow/integration/utils/constants";
 import type {
   DoctorIssue,
@@ -24,8 +24,32 @@ export class DoctorService {
   ): Promise<Result<DoctorReport>> {
     const issues: DoctorIssue[] = [];
     const adapters = createChannelAdapters(
-      getMergedTargetDefinitions(preferences.customTargets, preferences.agentDisplayOrder),
+      getMergedTargetDefinitions(
+        preferences.customTargets,
+        preferences.agentDisplayOrder,
+        preferences.targetStrategyOverrides,
+      ),
     );
+    const detectionByTarget = new Map<string, Awaited<ReturnType<ChannelAdapter["detect"]>>>();
+    const detectOnce = async (adapter: ChannelAdapter) => {
+      let detection = detectionByTarget.get(adapter.target);
+      if (!detection) {
+        detection = await adapter.detect();
+        detectionByTarget.set(adapter.target, detection);
+      }
+      return detection;
+    };
+    const validLeafById = new Map<string, LockFile["leafInventory"][number]>();
+    for (const item of lockFile.leafInventory) {
+      if (item.valid !== false) validLeafById.set(item.id, item);
+    }
+    const activeList = activeProjections(lockFile);
+    const activeProjectionByKey = new Map<string, ProjectionRecord>();
+    for (const item of activeList) {
+      const key = `${item.sourceId}\0${item.leafId}\0${item.target}`;
+      if (!activeProjectionByKey.has(key)) activeProjectionByKey.set(key, item);
+    }
+    const sourceIds = new Set(manifest.sources.map((source) => source.id));
 
     for (const source of manifest.sources) {
       const binding = summaryBinding(manifest.bindings[source.id], source.id, lockFile);
@@ -39,7 +63,7 @@ export class DoctorService {
           continue;
         }
 
-        const detection = await adapter.detect();
+        const detection = await detectOnce(adapter);
         if (!detection.available) {
           issues.push({
             severity: "error",
@@ -68,13 +92,8 @@ export class DoctorService {
             continue;
           }
 
-          const leaf = lockFile.leafInventory.find((item) => item.id === leafId && item.valid !== false);
-          const deployment = activeProjections(lockFile).find(
-            (item) =>
-              item.sourceId === source.id &&
-              item.leafId === leafId &&
-              item.target === adapter.target,
-          );
+          const leaf = validLeafById.get(leafId);
+          const deployment = activeProjectionByKey.get(`${source.id}\0${leafId}\0${adapter.target}`);
 
           if (!leaf) {
             issues.push({
@@ -170,10 +189,8 @@ export class DoctorService {
 
     await this.reportUnmanagedExternalSkills(lockFile, issues, adapters);
 
-    for (const deployment of activeProjections(lockFile)) {
-      const sourceStillExists = manifest.sources.some(
-        (source) => source.id === deployment.sourceId,
-      );
+    for (const deployment of activeList) {
+      const sourceStillExists = sourceIds.has(deployment.sourceId);
       if (!sourceStillExists) {
         issues.push({
           severity: "warning",
@@ -230,6 +247,9 @@ export class DoctorService {
         });
       for (const entry of entries) {
         const skillDir = path.join(detection.rootPath, entry.name);
+        if (managedTargetPaths.has(path.resolve(skillDir))) {
+          continue;
+        }
         const isDirectoryLike =
           entry.isDirectory() ||
           (entry.isSymbolicLink() &&
@@ -243,7 +263,7 @@ export class DoctorService {
         }
 
         const resolvedPath = await fs.realpath(skillDir).catch(() => path.resolve(skillDir));
-        if (managedTargetPaths.has(path.resolve(skillDir)) || seenPaths.has(resolvedPath)) {
+        if (seenPaths.has(resolvedPath)) {
           continue;
         }
 
@@ -309,5 +329,5 @@ function sourceLeafIds(lockFile: LockFile, sourceId: string): string[] {
 }
 
 function activeProjections(lockFile: LockFile): ProjectionRecord[] {
-  return lockFile.projections.filter((projection) => projection.status === "active");
+  return lockFile.projections.filter((projection) => !projection.projectId && projection.status === "active");
 }

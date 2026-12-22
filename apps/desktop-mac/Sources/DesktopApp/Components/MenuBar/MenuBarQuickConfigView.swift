@@ -12,6 +12,7 @@ struct MenuBarQuickConfigView: View {
 
     @State private var hoveredGroupId: String?
     @State private var hoverExpandTask: Task<Void, Never>?
+    @State private var isUpdateDetailPresented = false
 
     private let hoverExpandDelay: Duration = .milliseconds(500)
     private var theme: DesktopThemeMode {
@@ -33,10 +34,13 @@ struct MenuBarQuickConfigView: View {
     }
 
     var body: some View {
+        let cards = groupCards
+        let tagSnapshot = groupTagController.homeSnapshot(sourceIds: cards.map(\.id), locale: locale)
+
         ZStack {
             ScrollView {
                 LazyVStack(spacing: 8) {
-                    ForEach(groupCards) { card in
+                    ForEach(cards) { card in
                         SharedGroupCard(
                             card: card,
                             theme: theme,
@@ -75,7 +79,10 @@ struct MenuBarQuickConfigView: View {
                             onToggleAllTargets: {
                                 Task { await viewModel.toggleAllTargets(sourceId: card.id) }
                             },
-                            groupTagItems: groupTagController.resolvedTags(forSourceId: card.id, locale: locale),
+                            onRetryConfiguration: {
+                                viewModel.retryConfiguration(sourceId: card.id)
+                            },
+                            groupTagItems: tagSnapshot.tagsBySourceID[card.id] ?? [],
                             groupTagSuggestions: [],
                             canCreateGroupTag: false,
                             canDeleteGroupTags: false,
@@ -83,6 +90,7 @@ struct MenuBarQuickConfigView: View {
                             onDeleteGroupTag: nil,
                             onSelectGroupTag: nil
                         )
+                        .equatable()
                         .onHover { isHovering in
                             if isHovering {
                                 scheduleHoverExpansion(for: card.id)
@@ -104,6 +112,20 @@ struct MenuBarQuickConfigView: View {
                 topBar
                 Spacer(minLength: 0)
                 actionBar
+            }
+
+            if isUpdateDetailPresented {
+                DesktopUpdateDetailView(
+                    viewModel: settingsViewModel,
+                    theme: theme,
+                    onClose: { isUpdateDetailPresented = false },
+                    isCompact: true
+                )
+                .frame(width: 344, height: 470)
+                .background(menuBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .shadow(radius: 18)
+                .zIndex(20)
             }
         }
         .frame(width: 360)
@@ -181,6 +203,17 @@ struct MenuBarQuickConfigView: View {
             .buttonStyle(.plain)
             .padding(.horizontal, 0)
             .frame(height: 22)
+
+            AppUpdateIndicatorButton(
+                snapshot: settingsViewModel.updateSnapshot,
+                updater: settingsViewModel.updater,
+                theme: theme,
+                accent: accent,
+                size: 22,
+                locale: locale,
+                allowDismiss: false,
+                onOpen: { isUpdateDetailPresented = true }
+            )
 
             Spacer()
 

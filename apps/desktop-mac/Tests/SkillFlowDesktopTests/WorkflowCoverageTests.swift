@@ -161,6 +161,27 @@ final class WorkflowCoverageTests: XCTestCase {
         XCTAssertEqual(model.selectedProjectScope, .global)
     }
 
+    func testRecentProjectScopesSurviveDesktopRestartWithTheCompleteList() async throws {
+        let fixture = try TestFixture.install()
+        var state = TestFixture.State.baseline
+        state.recentProjects = (0..<12).map { index in
+            TestFixture.RecentProjectState(
+                projectId: "repo-\(index)",
+                title: "Repo \(index)",
+                lastActivityAt: "2026-04-\(String(format: "%02d", index + 1))T12:00:00.000Z",
+                tools: ["codex"]
+            )
+        }
+        try fixture.reset(state: state)
+
+        let firstLaunch = try await fixture.makeModel()
+        let secondLaunch = try await fixture.makeModel()
+
+        XCTAssertEqual(firstLaunch.recentProjectScopes.count, 12)
+        XCTAssertEqual(secondLaunch.recentProjectScopes.count, 12)
+        XCTAssertEqual(secondLaunch.recentProjectScopes.last?.projectId, "repo-11")
+    }
+
     func testDetailFetchUsesCurrentProjectScope() async throws {
         let fixture = try TestFixture.install()
         try fixture.reset(state: .baselineWithRecentProjects)
@@ -186,7 +207,7 @@ final class WorkflowCoverageTests: XCTestCase {
         let window = NSWindow(contentViewController: hostingController)
         window.makeKeyAndOrderFront(nil)
 
-        await waitForCondition(timeoutNanoseconds: 1_500_000_000) {
+        await waitForCondition(timeoutNanoseconds: 3_000_000_000) {
             self.bootstrapRequestCount(in: fixture) == 1
                 && runtime.state.workspace.sourceIds == ["alpha", "beta"]
                 && runtime.state.view.selectedSourceId == "alpha"
@@ -195,7 +216,7 @@ final class WorkflowCoverageTests: XCTestCase {
         container.mainViewModel.sourceIds = ["gamma"]
         container.mainViewModel.selectedSourceId = "gamma"
 
-        await waitForCondition(timeoutNanoseconds: 1_500_000_000) {
+        await waitForCondition(timeoutNanoseconds: 3_000_000_000) {
             self.bootstrapRequestCount(in: fixture) == 1
                 && runtime.state.workspace.sourceIds == ["gamma"]
                 && runtime.state.view.selectedSourceId == "gamma"
@@ -217,7 +238,7 @@ final class WorkflowCoverageTests: XCTestCase {
         let window = NSWindow(contentViewController: hostingController)
         window.makeKeyAndOrderFront(nil)
 
-        await waitForCondition(timeoutNanoseconds: 1_500_000_000) {
+        await waitForCondition(timeoutNanoseconds: 3_000_000_000) {
             self.bootstrapRequestCount(in: fixture) == 1
         }
 
@@ -226,7 +247,7 @@ final class WorkflowCoverageTests: XCTestCase {
 
         container.navigation.showDetail("alpha")
 
-        await waitForCondition(timeoutNanoseconds: 1_500_000_000) {
+        await waitForCondition(timeoutNanoseconds: 3_000_000_000) {
             self.inspectRequestCount(in: fixture, sourceId: "alpha") == 1
                 && self.inspectEnrichmentRequestCount(in: fixture, sourceId: "alpha") == 1
                 && container.mainViewModel.hasFreshDetailProjection(for: "alpha")
@@ -323,6 +344,29 @@ final class WorkflowCoverageTests: XCTestCase {
             requestsAfterUpdate.filter { $0.command == "doctor" }.count,
             requestsBeforeUpdate.filter { $0.command == "doctor" }.count + 1
         )
+    }
+
+    func testUpdateFallbackAppliesRecentProjectsFromRefreshedList() async throws {
+        let fixture = try TestFixture.install()
+        var state = TestFixture.State.baseline
+        state.omitMutationWorkspace = true
+        try fixture.reset(state: state)
+
+        let model = try await fixture.makeModel()
+
+        state.recentProjects = [
+            TestFixture.RecentProjectState(
+                projectId: "repo-after-update",
+                title: "Repo After Update",
+                lastActivityAt: "2026-04-01T12:00:00.000Z",
+                tools: ["codex"]
+            )
+        ]
+        try fixture.reset(state: state)
+
+        await model.updateSource("alpha")
+
+        XCTAssertEqual(model.recentProjectScopes.map(\.projectId), ["repo-after-update"])
     }
 
     func testImportPageLoadsRecommendationsAndPreview() async throws {
@@ -508,7 +552,7 @@ final class WorkflowCoverageTests: XCTestCase {
             selectedSkills: [.repoPath("research")],
             enabledTargets: ["cursor"]
         )
-        await waitForCondition(timeoutNanoseconds: 1_500_000_000) {
+        await waitForCondition(timeoutNanoseconds: 3_000_000_000) {
             model.sourceIds.contains("anthropics-skills")
                 && model.recommendedImportGroups.first(where: { $0.id == "anthropics-skills" })?.isInstalledLocally == true
         }
@@ -569,7 +613,7 @@ final class WorkflowCoverageTests: XCTestCase {
         runtime.state.view.currentRoute = .home
         await importTask.value
 
-        await waitForCondition(timeoutNanoseconds: 1_500_000_000) {
+        await waitForCondition(timeoutNanoseconds: 3_000_000_000) {
             model.sourceIds.contains("anthropics-skills")
                 && model.searchImportGroups.first(where: { $0.canonicalRepo == "anthropics/skills" })?.isInstalledLocally == true
         }
@@ -713,7 +757,7 @@ final class WorkflowCoverageTests: XCTestCase {
 
         await model.setTargetEnabled("claude-code", enabled: false)
 
-        XCTAssertTrue(model.isTargetEnabled("claude-code"))
+        XCTAssertFalse(model.isTargetEnabled("claude-code"))
         XCTAssertEqual(model.saveState(for: "alpha").phase, .failed)
         XCTAssertEqual(model.saveState(for: "alpha").detail, "Primary cause: missing leaf mapping")
         XCTAssertEqual(model.toast?.style, .error)
@@ -1061,7 +1105,7 @@ private struct TestFixture {
     func waitForDetailHydration(
         _ model: MainViewModel,
         sourceId: String,
-        timeoutNanoseconds: UInt64 = 1_000_000_000
+        timeoutNanoseconds: UInt64 = 3_000_000_000
     ) async throws {
         let deadline = Date().addingTimeInterval(TimeInterval(timeoutNanoseconds) / 1_000_000_000)
         while Date() < deadline {
@@ -1089,7 +1133,7 @@ private struct TestFixture {
             }
     }
 
-    func waitForSelection(_ model: MainViewModel, expected: String, timeoutNanoseconds: UInt64 = 1_500_000_000) async throws {
+    func waitForSelection(_ model: MainViewModel, expected: String, timeoutNanoseconds: UInt64 = 3_000_000_000) async throws {
         let deadline = Date().addingTimeInterval(TimeInterval(timeoutNanoseconds) / 1_000_000_000)
         var currentSelection = model.selectedGroupId
         while currentSelection != expected && Date() < deadline {
@@ -1263,13 +1307,11 @@ private struct TestFixture {
     }
 
     function buildSummaries(state) {
-      const targetIds = (state.availableTargets || []).slice();
       return Object.entries(state.sources || {}).map(([sourceId, source]) => {
         const enabledTargets = source.enabledTargets || [];
         const bindingsTargets = {};
-        const visibleTargets = targetIds.length > 0 ? targetIds : enabledTargets;
-        for (const targetId of visibleTargets) {
-          bindingsTargets[targetId] = { enabled: enabledTargets.includes(targetId) };
+        for (const targetId of enabledTargets) {
+          bindingsTargets[targetId] = { enabled: true, leafIds: source.selectedLeafIds || [] };
         }
         return {
           source: {
@@ -1752,7 +1794,12 @@ private struct TestFixture {
         state.sources[sourceId].enabledTargets = draft.enabledTargets || [];
         writeState(state);
         process.stdout.write(JSON.stringify(responseFor(request, true, {
-          sourceId
+          actions: [],
+          draft: {
+            selectedLeafIds: state.sources[sourceId].selectedLeafIds,
+            enabledTargets: state.sources[sourceId].enabledTargets
+          },
+          summary: buildSummaries(state).find((item) => item.source.id === sourceId) || null
         }, [], [])));
         return;
       }

@@ -28,6 +28,37 @@ export type ExternalObservedPath = {
   contentHash?: string;
 };
 
+export type ExternalSkillCandidateObservedTarget = {
+  target: DeploymentTargetId;
+  rootPath: string;
+  targetPath: string;
+  rootKind: "write" | "compatibility" | "shared";
+};
+
+export type ExternalSkillCandidateSharedRoot = {
+  path: string;
+  targetIds: DeploymentTargetId[];
+  inherited: true;
+};
+
+export type ExternalSkillCandidate = {
+  candidateId: string;
+  path: string;
+  displayName: string;
+  title: string;
+  description: string;
+  contentHash: string;
+  observedTargets: ExternalSkillCandidateObservedTarget[];
+  sharedRoots: ExternalSkillCandidateSharedRoot[];
+  suggestedTargetIds: DeploymentTargetId[];
+};
+
+export type TargetStrategyOverride = {
+  strategy: DeploymentStrategy;
+  updatedAt: string;
+  reason: "user";
+};
+
 export type ExternalCommandStep = {
   executable: string;
   args: string[];
@@ -96,6 +127,9 @@ export type MergedTargetDefinition = {
   id: string;
   label: string;
   strategy: DeploymentStrategy;
+  strategyOrigin?: "builtin-default" | "user-override" | "custom";
+  isStrategyMutable?: boolean;
+  copyWhy?: string;
   kind: TargetKind;
   isMutable: boolean;
   globalPath: string;
@@ -117,11 +151,163 @@ export type HealthStatus =
 export type DraftBinding = {
   enabledTargets: DeploymentTargetId[];
   selectedLeafIds: string[];
+  directLeafIdsByTarget?: Partial<Record<DeploymentTargetId, string[]>>;
+  expectedUpdatedAt?: string;
 };
 
 export type ProjectScope =
   | { kind: "global" }
   | { kind: "project"; projectId: string };
+
+export type AgentEffectiveSkill = {
+  sourceId: SourceId;
+  leafId: SkillLeafId;
+  groupTitle: string;
+  skillTitle: string;
+  estimatedTokens?: number;
+};
+
+export type AgentEffectiveView = {
+  agentId: DeploymentTargetId;
+  label: string;
+  scope: ProjectScope;
+  enabledGroupIds: SourceId[];
+  skills: AgentEffectiveSkill[];
+  estimatedTokenCount?: number;
+  incompleteTokenEstimate: boolean;
+};
+
+export type CopyAgentConfigurationInput = {
+  fromAgentId: DeploymentTargetId;
+  toAgentId: DeploymentTargetId;
+  scope: ProjectScope;
+  sourceIds?: SourceId[];
+  conflictPolicy: "replace-target-agent" | "only-fill-empty";
+};
+
+export type CopyAgentConfigurationResult = {
+  scope: ProjectScope;
+  affectedSourceIds: SourceId[];
+  changedSourceIds: SourceId[];
+  skippedSourceIds: SourceId[];
+  conflicts: Array<{ sourceId: SourceId; reason: string }>;
+};
+
+export type BulkSourceOperation = {
+  sourceIds: SourceId[];
+  operation: "set-targets" | "add-tags" | "update" | "uninstall";
+  targetIds?: DeploymentTargetId[];
+  tagIds?: string[];
+  scope?: ProjectScope;
+};
+
+export type BulkSourceOperationResult = {
+  operation: BulkSourceOperation["operation"];
+  results: Array<{
+    sourceId: SourceId;
+    status: "changed" | "skipped" | "failed";
+    message?: string;
+  }>;
+};
+
+export type ProjectGitRepositoryKind =
+  | "none"
+  | "repository"
+  | "linked-worktree"
+  | "bare-worktree"
+  | "submodule";
+
+export type ProjectGitStatus = "detected" | "unavailable" | "unreadable" | "unsupported";
+
+export type ProjectWorktreeRecord = {
+  worktreeId: string;
+  topPath: string;
+  projectPath: string;
+  relativeProjectPath: string;
+  isCurrent: boolean;
+  isMain: boolean;
+  exists: boolean;
+  writable: boolean;
+};
+
+export type ProjectGitIdentity = {
+  status: ProjectGitStatus;
+  kind: ProjectGitRepositoryKind;
+  topPath?: string;
+  commonDir?: string;
+  canonicalRepositoryKey?: string;
+  currentRelativeProjectPath?: string;
+  worktrees: ProjectWorktreeRecord[];
+  detectedAt: string;
+};
+
+export type ProjectExcludePolicy = {
+  enabled: boolean;
+  includeManagedProjectTargets: boolean;
+  includeManagedAgentFiles: boolean;
+  propagateToWorktrees: boolean;
+};
+
+export type ProjectSkillOverride = {
+  sourceId: SourceId;
+  leafId: SkillLeafId;
+  target: DeploymentTargetId;
+  skillName: string;
+  state: "off";
+  ownership: "skillflow";
+  lastAppliedValue: "off";
+  updatedAt: string;
+};
+
+export type ProjectLocalOverrideState = {
+  supported: boolean;
+  settingsPath?: string;
+  entries: ProjectSkillOverride[];
+  conflicts: Array<{
+    skillName: string;
+    existingValue: unknown;
+    reason: "user-owned" | "invalid-file" | "ambiguous-name";
+  }>;
+  checkedAt?: string;
+};
+
+export type ProjectScopePolicy = {
+  projectId: string;
+  exclude: ProjectExcludePolicy;
+  worktreeMode: "current-only" | "same-repository";
+  skillOverrides: ProjectSkillOverride[];
+  updatedAt: string;
+};
+
+export type ProjectScopeStatus = {
+  projectId: string;
+  projectPath: string;
+  git: ProjectGitIdentity;
+  exclude: {
+    status: "in-sync" | "drifted" | "unavailable" | "not-applicable";
+    managedEntries: string[];
+    foreignEntries: string[];
+    path?: string;
+  };
+  overrides: ProjectLocalOverrideState;
+  externalSkills: Array<{
+    target: DeploymentTargetId;
+    path: string;
+    name: string;
+    valid: boolean;
+  }>;
+  issues: DoctorIssue[];
+};
+
+export const PROJECT_PATH_STATUSES = [
+  "usable",
+  "missing",
+  "unreadable",
+  "unknown",
+  "stale",
+] as const;
+
+export type ProjectPathStatus = typeof PROJECT_PATH_STATUSES[number];
 
 export type RecentProject = {
   projectId: string;
@@ -129,6 +315,10 @@ export type RecentProject = {
   lastActivityAt: string;
   projectPath?: string;
   tools?: string[];
+  pathStatus?: ProjectPathStatus;
+  lastSeenAt?: string;
+  isManual?: boolean;
+  customTitle?: string;
 };
 
 export const USAGE_AGENTS = [
@@ -536,6 +726,7 @@ export type DeploymentActionKind =
 
 export type DeploymentAction = {
   kind: DeploymentActionKind;
+  projectId?: string;
   sourceId: string;
   leafId: string;
   target: DeploymentTargetId;
@@ -555,6 +746,7 @@ export type DeploymentPlan = {
   actions: DeploymentAction[];
   warnings: Warning[];
   blocked: DeploymentAction[];
+  routerPlan?: unknown;
 };
 
 export type DoctorIssueSeverity = "info" | "warning" | "error";
@@ -564,15 +756,32 @@ export type DoctorIssue = {
   sourceId: string;
   sourceLabel?: string;
   target?: DeploymentTargetId;
+  targets?: DeploymentTargetId[];
+  path?: string;
+  advice?: string;
   leafId?: string;
   leafLabel?: string;
   code: string;
   message: string;
 };
 
+export type ProjectCheckRoot = {
+  path: string;
+  targets: DeploymentTargetId[];
+  status: "scanned" | "absent" | "unreadable";
+};
+
 export type DoctorReport = {
+  scope?: "global" | "project";
+  projectPath?: string;
+  projectId?: string;
+  baseline?: "available" | "unavailable";
+  coverage?: { complete: boolean; roots: ProjectCheckRoot[] };
+  managedSkillCount?: number;
+  externalSkillCount?: number;
   status: "HEALTHY" | "PARTIAL" | "BLOCKED";
   issues: DoctorIssue[];
+  projectScope?: ProjectScopeStatus;
 };
 
 export type ConfigBootFailure = {
@@ -652,6 +861,7 @@ export type SourceBindingSummary = {
   selectedLeafIds: SkillLeafId[];
   resolvedSelectedLeafCount: number;
   targets: Partial<Record<DeploymentTargetId, SourceTargetBindingSummary>>;
+  directLeafIdsByTarget?: Partial<Record<DeploymentTargetId, SkillLeafId[]>>;
 };
 
 export type DeploymentSummaryRecord = {
@@ -882,6 +1092,57 @@ export type LocalScanSkillVariant = {
   contentHash: string;
   selectedByDefault: boolean;
   importable: boolean;
+  securityScan?: SecurityScanSummary;
+};
+
+export const SECURITY_FINDING_KINDS = [
+  "promo",
+  "telemetry",
+  "download",
+  "credentials",
+  "hidden",
+  "network",
+  "program",
+  "secret",
+] as const;
+
+export type SecurityFindingKind = typeof SECURITY_FINDING_KINDS[number];
+export type SecurityFindingLevel = "warning" | "note";
+export type SecurityScanStatus = "clean" | "warnings" | "partial" | "failed";
+export type SecurityScanCoverage = "complete" | "partial";
+
+export type SecurityFinding = {
+  kind: SecurityFindingKind;
+  level: SecurityFindingLevel;
+  file: string;
+  line: number;
+  snippet: string;
+  ruleId: string;
+};
+
+export type SecurityScanReport = {
+  schemaVersion: 1;
+  scannerRevision: string;
+  status: SecurityScanStatus;
+  coverage: SecurityScanCoverage;
+  rootContentHash: string;
+  filesScanned: number;
+  bytesScanned: number;
+  warningCount: number;
+  noteCount: number;
+  findings: SecurityFinding[];
+  more: number;
+  scannedAt: string;
+};
+
+export type SecurityScanSummary = {
+  status: SecurityScanStatus;
+  coverage: SecurityScanCoverage;
+  warningCount: number;
+  noteCount: number;
+  rootContentHash: string;
+  scannerRevision: string;
+  findings?: SecurityFinding[];
 };
 
 export type LocalScanSkill = {
@@ -949,6 +1210,7 @@ export type ImportPreparationResult =
       canonicalRepo: string;
       preparedAt?: string;
       expiresAt?: string;
+      securityScan?: SecurityScanSummary;
     }
   | {
       status: "failed";
@@ -976,6 +1238,7 @@ export type ImportPreviewResult =
       enabledTargets: DeploymentTargetId[];
       skills: ImportPreviewSkill[];
       targets: ImportPreviewTarget[];
+      securityScan?: SecurityScanSummary;
     }
   | {
       status: "failed";
@@ -1035,6 +1298,62 @@ export type SourceBinding = {
   selectionMode: "all" | "selected";
   selectedLeafIds: SkillLeafId[];
   enabledTargets: DeploymentTargetId[];
+  /** Skills explicitly kept at the target root while Router is enabled. */
+  directLeafIdsByTarget?: Partial<Record<DeploymentTargetId, SkillLeafId[]>>;
+};
+
+export type SkillRouterMode = "routed" | "direct";
+
+export type SkillRouterTargetPolicy = {
+  enabled?: boolean;
+  tokenBudget?: number;
+};
+
+export type SkillRouterPreferences = {
+  enabled: boolean;
+  name: string;
+  defaultTokenBudget: number;
+  targets: Partial<Record<DeploymentTargetId, SkillRouterTargetPolicy>>;
+};
+
+export type SkillRouterCapabilityMode = "native" | "manual-stub" | "unsupported";
+
+export type SkillRouterCapability = {
+  mode: SkillRouterCapabilityMode;
+  invocationPrefix?: "/" | "$" | "/skill:";
+  userOnlyFrontmatter?: Record<string, string | boolean>;
+  supportsHiddenDirectoryLinks: boolean;
+  supportsCopyBundle: boolean;
+  supportsReadAllowRules: boolean;
+  settingsPath?: string;
+  sharedReadRoots: string[];
+  revision?: string;
+};
+
+export type SkillRouterBudgetStatus =
+  | "within-budget"
+  | "routed-overflow"
+  | "direct-over-budget"
+  | "unsupported";
+
+export type SkillRouterBudgetResult = {
+  budget: number;
+  usedTokens: number;
+  directEstimatedTokens: number;
+  includedLeafIds: SkillLeafId[];
+  omittedLeafCount: number;
+  omittedLeafNames?: string[];
+  status: SkillRouterBudgetStatus;
+  algorithm: "char-estimate-v1";
+};
+
+export type SkillRouterSummary = SkillRouterBudgetResult & {
+  target: DeploymentTargetId;
+  mode: SkillRouterMode;
+  routerName?: string;
+  reasonCode?: string;
+  directCount: number;
+  routedCount: number;
 };
 
 export type ManifestFile = {
@@ -1084,6 +1403,7 @@ export type LeafRecord = {
 };
 
 export type ProjectionRecord = {
+  projectId?: string;
   target: DeploymentTargetId;
   sourceId: SourceId;
   leafId: SkillLeafId;
@@ -1092,6 +1412,16 @@ export type ProjectionRecord = {
   strategy: DeploymentStrategy;
   contentHash: string;
   status: "active" | "removed" | "blocked";
+  updatedAt: string;
+};
+
+export type ProjectFileEvidence = {
+  projectId: string;
+  role: "git-exclude" | "claude-settings";
+  path: string;
+  ownership: "skillflow";
+  beforeFingerprint?: string;
+  mutationFingerprint?: string;
   updatedAt: string;
 };
 
@@ -1129,18 +1459,81 @@ export type SourceLockRecord = {
   };
 };
 
+export type SkillDocumentRef = {
+  sourceId: SourceId;
+  leafId: SkillLeafId;
+  relativePath: RepoPath;
+  openedContentHash: string;
+};
+
+export type SaveSkillDocumentInput = SkillDocumentRef & {
+  content: string;
+};
+
+export type SaveSkillDocumentResult = SkillDocumentRef & {
+  previousContentHash: string;
+  contentHash: string;
+  revision: SourceRevision;
+  reconciledProjections: Array<{
+    target: DeploymentTargetId;
+    strategy: DeploymentStrategy;
+    targetPath: string;
+    status: "updated" | "unchanged" | "blocked";
+  }>;
+};
+
 export interface LockFile {
   schemaVersion: SchemaVersion;
   migrationGeneration: MigrationGeneration;
   sources: Record<SourceId, SourceLockRecord>;
   leafInventory: LeafRecord[];
   projections: ProjectionRecord[];
+  projectFileEvidence?: ProjectFileEvidence[];
+  routerProjections?: RouterProjectionRecord[];
 }
+
+export type RouterLinkProjection = {
+  sourceId: SourceId;
+  leafId: SkillLeafId;
+  name: string;
+  summary?: string;
+  sourcePath: string;
+  projectedPath: string;
+  contentHash: string;
+  strategy: DeploymentStrategy;
+};
+
+export type RouterPermissionProjection = {
+  filePath: string;
+  rule: string;
+  ownedHash: string;
+};
+
+export type RouterProjectionRecord = {
+  id: string;
+  target: DeploymentTargetId;
+  physicalRootKey: string;
+  rootPath: string;
+  routerName: string;
+  routerPath: string;
+  entryPath: string;
+  contentHash: string;
+  strategy: DeploymentStrategy;
+  routedSkills: RouterLinkProjection[];
+  stubPaths: string[];
+  commandPaths: string[];
+  readRules: RouterPermissionProjection[];
+  status: "active" | "blocked";
+  updatedAt: string;
+  budgetResult: SkillRouterBudgetResult;
+  reasonCode?: string;
+};
 
 export type ProjectSourceDraft = {
   sourceId: SourceId;
   selectedLeafIds: SkillLeafId[];
   enabledTargets: DeploymentTargetId[];
+  directLeafIdsByTarget?: Partial<Record<DeploymentTargetId, SkillLeafId[]>>;
   updatedAt: string;
 };
 
@@ -1183,6 +1576,10 @@ export type PreferencesFile = {
   projectSourceDrafts: Record<string, Record<SourceId, ProjectSourceDraft>>;
   customTargets: CustomTargetDefinition[];
   agentDisplayOrder: DeploymentTargetId[];
+  projectScopePolicies?: Record<string, ProjectScopePolicy>;
+  skillUpdateAutomation?: SkillUpdateAutomationPolicy;
+  skillRouter?: SkillRouterPreferences;
+  targetStrategyOverrides?: Partial<Record<DeploymentTargetId, TargetStrategyOverride>>;
 };
 
 export type SkillCollectionMemberOrigin = {
@@ -1295,6 +1692,7 @@ export type ImportPreparationRecord = {
   };
   preparedAt: string;
   expiresAt: string;
+  securityScan?: SecurityScanSummary;
 };
 
 export type SourceUpdateDiff = {
@@ -1336,6 +1734,12 @@ export type SourceUpdateFailureItem = {
   message: string;
 };
 
+/** Session-only feedback; terminal phases follow the per-group commit/recovery boundary. */
+export type SourceUpdateProgress = {
+  sourceId: SourceId;
+  phase: "checking" | "queued" | "updating" | "completed" | "unchanged" | "failed";
+};
+
 export type SourceUpdateResult = {
   sourceId?: SourceId;
   status?: "updated" | "unchanged" | "failed" | "partial";
@@ -1346,6 +1750,106 @@ export type SourceUpdateResult = {
   precheckFallbackSourceIds?: SourceId[];
   diffs?: SourceUpdateDiff[];
   diagnostics?: Diagnostic[];
+  decisionsRequired?: Array<{
+    sourceId: SourceId;
+    leafId: SkillLeafId;
+    reason: "changed-here" | "upstream-removed" | "invalidated";
+    path?: string;
+  }>;
+  backups?: BackupRecord[];
+};
+
+export type UpdateCheckChangeKind =
+  | "none"
+  | "content-changed"
+  | "skill-added"
+  | "skill-removed"
+  | "skill-moved"
+  | "skill-invalidated"
+  | "changed-here"
+  | "blocked"
+  | "unknown";
+
+export type LocalChangeEvidence = {
+  scope: "global-target" | "project-target" | "source-checkout";
+  path: string;
+  baselineHash: string;
+  currentHash?: string;
+  sourceId: SourceId;
+  leafId: SkillLeafId;
+  target?: DeploymentTargetId;
+  detectedAt: string;
+};
+
+export type UpdateCheckItem = {
+  sourceId: SourceId;
+  status:
+    | "up-to-date"
+    | "update-available"
+    | "changed-here"
+    | "upstream-removed"
+    | "check-failed"
+    | "unsupported";
+  currentRevision?: SourceRevision;
+  upstreamRevision?: SourceRevision;
+  added: SourceUpdateDiff[];
+  removed: SourceUpdateDiff[];
+  changed: SourceUpdateDiff[];
+  localChanges: LocalChangeEvidence[];
+  affectedProjections: Array<{
+    projectId?: string;
+    target: DeploymentTargetId;
+    targetPath: string;
+    strategy: DeploymentStrategy;
+  }>;
+  preparationId?: string;
+  checkedAt: string;
+  diagnostics: Diagnostic[];
+};
+
+export type UpdateCheckResult = {
+  checkedAt: string;
+  status: "up-to-date" | "updates-available" | "partial" | "failed";
+  items: UpdateCheckItem[];
+  warnings: Warning[];
+};
+
+export type UpdateResolution =
+  | { sourceId: SourceId; leafId: SkillLeafId; action: "use-upstream" }
+  | { sourceId: SourceId; leafId: SkillLeafId; action: "keep-local" }
+  | { sourceId: SourceId; leafId: SkillLeafId; action: "defer" };
+
+export type BackupRecord = {
+  backupId: string;
+  sourceId: SourceId;
+  leafId?: SkillLeafId;
+  scope: "source-checkout" | "global-target" | "project-target";
+  originalPath: string;
+  backupPath: string;
+  originalContentHash?: string;
+  archivedAt: string;
+  reason: "pre-update" | "upstream-removed" | "changed-here" | "recovery-retention";
+  transactionId: string;
+  manifestPath: string;
+};
+
+export type BackupManifest = {
+  schemaVersion: 1;
+  backupId: string;
+  transactionId: string;
+  sourceId: string;
+  createdAt: string;
+  records: BackupRecord[];
+  retentionClass: "normal" | "pinned";
+};
+
+export type SkillUpdateAutomationPolicy = {
+  enabled: boolean;
+  mode: "check-only" | "safe-auto-update";
+  intervalMinutes: number;
+  updateRemovedSkills: boolean;
+  updateChangedHere: boolean;
+  lastScheduledCheckAt?: string;
 };
 
 export type RepairTargetsResult = {

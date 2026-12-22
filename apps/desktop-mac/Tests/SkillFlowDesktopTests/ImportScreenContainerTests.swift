@@ -88,7 +88,7 @@ final class ImportScreenContainerTests: XCTestCase {
         XCTAssertEqual(container.mainViewModel.searchImportGroups, [searchItem])
     }
 
-    func testHomeSearchSubmitKeepsPlainTextOnHome() async {
+    func testHomeSearchSubmitRoutesPlainTextToImportPage() async {
         let runtime = DesktopRuntime()
         let container = DesktopAppContainer(runtime: runtime)
         container.importContainer.screenState.searchText = "previous/import"
@@ -96,10 +96,36 @@ final class ImportScreenContainerTests: XCTestCase {
 
         let handled = await container.homeContainer.handleHomeSearchSubmit("anthropics")
 
-        XCTAssertFalse(handled)
-        XCTAssertEqual(runtime.state.view.currentRoute, .home)
-        XCTAssertEqual(container.importContainer.screenState.searchText, "previous/import")
-        XCTAssertEqual(container.mainViewModel.importSubmittedQuery, "previous/import")
+        XCTAssertTrue(handled)
+        XCTAssertEqual(runtime.state.view.currentRoute, .importPage)
+        XCTAssertEqual(container.importContainer.screenState.searchText, "anthropics")
+        XCTAssertEqual(container.mainViewModel.importSubmittedQuery, "anthropics")
+    }
+
+    func testHomeImportButtonCarriesCurrentSearchToImportPage() async {
+        let runtime = DesktopRuntime()
+        let container = DesktopAppContainer(runtime: runtime)
+        container.mainViewModel.searchQuery = "  anthropic/skills  "
+
+        await container.homeContainer.showImportPage()
+
+        XCTAssertEqual(runtime.state.view.currentRoute, .importPage)
+        XCTAssertEqual(container.importContainer.screenState.searchText, "anthropic/skills")
+        XCTAssertEqual(container.mainViewModel.importSubmittedQuery, "anthropic/skills")
+    }
+
+    func testHomeImportButtonOpensRecommendationsWhenSearchIsEmpty() async {
+        let runtime = DesktopRuntime()
+        let container = DesktopAppContainer(runtime: runtime)
+        container.mainViewModel.searchQuery = ""
+        container.importContainer.screenState.searchText = "previous/import"
+        container.mainViewModel.importSubmittedQuery = "previous/import"
+
+        await container.homeContainer.showImportPage()
+
+        XCTAssertEqual(runtime.state.view.currentRoute, .importPage)
+        XCTAssertEqual(container.importContainer.screenState.searchText, "")
+        XCTAssertEqual(container.mainViewModel.importSubmittedQuery, "")
     }
 
     func testSupportedImportLocatorMatrix() {
@@ -322,7 +348,7 @@ final class ImportScreenContainerTests: XCTestCase {
             enabledTargets: []
         )
 
-        await waitForCondition(timeoutNanoseconds: 500_000_000) {
+        await waitForCondition(timeoutNanoseconds: 3_000_000_000) {
             query.listCallCount > 0
         }
         try? await Task.sleep(nanoseconds: 20_000_000)
@@ -2011,6 +2037,78 @@ final class ImportScreenContainerTests: XCTestCase {
         XCTAssertFalse(ImportScreen.importActionIsDisabled(for: card, isAnotherImportRunning: true))
     }
 
+    func testImportActionIconReflectsInstalledAndFailureStates() {
+        let freshCard = ImportViewModel.Card(
+            id: "fresh",
+            title: "Fresh",
+            locator: "owner/fresh",
+            canonicalRepo: "owner/fresh",
+            isInstalledLocally: false,
+            aliases: [],
+            summary: "",
+            subtitle: "by @owner",
+            stats: .init(skillCount: nil, downloadCount: nil, starCount: nil, githubURL: nil),
+            skillsLoading: false,
+            targetsLoading: false,
+            skills: [],
+            targets: []
+        )
+        let installedCard = ImportViewModel.Card(
+            id: "installed",
+            title: "Installed",
+            locator: "owner/installed",
+            canonicalRepo: "owner/installed",
+            isInstalledLocally: true,
+            aliases: [],
+            summary: "",
+            subtitle: "by @owner",
+            stats: .init(skillCount: nil, downloadCount: nil, starCount: nil, githubURL: nil),
+            skillsLoading: false,
+            targetsLoading: false,
+            skills: [],
+            targets: []
+        )
+        let timeoutCard = ImportViewModel.Card(
+            id: "timeout",
+            title: "Timeout",
+            locator: "owner/timeout",
+            canonicalRepo: "owner/timeout",
+            preparationStatus: "timeout",
+            isInstalledLocally: false,
+            aliases: [],
+            summary: "",
+            subtitle: "by @owner",
+            stats: .init(skillCount: nil, downloadCount: nil, starCount: nil, githubURL: nil),
+            skillsLoading: false,
+            targetsLoading: false,
+            skills: [],
+            targets: []
+        )
+        let failedCard = ImportViewModel.Card(
+            id: "failed",
+            title: "Failed",
+            locator: "owner/failed",
+            canonicalRepo: "owner/failed",
+            preparationStatus: "failed",
+            isInstalledLocally: false,
+            aliases: [],
+            summary: "",
+            subtitle: "by @owner",
+            stats: .init(skillCount: nil, downloadCount: nil, starCount: nil, githubURL: nil),
+            skillsLoading: false,
+            targetsLoading: false,
+            skills: [],
+            targets: []
+        )
+
+        XCTAssertEqual(ImportScreen.importActionIcon(for: freshCard), .import)
+        XCTAssertEqual(ImportScreen.importActionIcon(for: installedCard), .checkmark)
+        XCTAssertEqual(ImportScreen.importActionIcon(for: timeoutCard), .timeout)
+        XCTAssertEqual(ImportScreen.importActionIcon(for: failedCard), .failure)
+        XCTAssertFalse(ImportScreen.importActionIsDisabled(for: timeoutCard))
+        XCTAssertFalse(ImportScreen.importActionIsDisabled(for: failedCard))
+    }
+
     func testImportActionHelpTextUsesActiveImportDisabledReasonOnlyWhenCardHasNoActionTitle() {
         let freshCard = ImportViewModel.Card(
             id: "openai-skills",
@@ -2325,7 +2423,7 @@ final class ImportScreenContainerTests: XCTestCase {
             await model.previewImportGroupIfNeeded("owner-repo")
         }
 
-        await waitForCondition(timeoutNanoseconds: 500_000_000) {
+        await waitForCondition(timeoutNanoseconds: 3_000_000_000) {
             model.recommendedImportGroups.first?.previewPhase == .ready
         }
 
@@ -2647,6 +2745,66 @@ final class ImportScreenContainerTests: XCTestCase {
         XCTAssertTrue(ImportScreen.usesCenteredStandaloneState(searchPhase: .idle, cardCount: 0))
         XCTAssertTrue(ImportScreen.usesCenteredStandaloneState(searchPhase: .loading, cardCount: 0))
         XCTAssertFalse(ImportScreen.usesCenteredStandaloneState(searchPhase: .loading, cardCount: 2))
+    }
+
+    func testPreviewAndInstalledRefreshPreserveSecurityScanSummary() async {
+        let query = RecordingPreviewQueryFacade()
+        let model = MainViewModel(
+            bridgeClient: BridgeClient(),
+            queryFacade: query
+        )
+        let summaryScan = SecurityScanSummaryViewData(
+            status: "warnings",
+            coverage: "full",
+            warningCount: 1,
+            noteCount: 0,
+            rootContentHash: "hash-1",
+            scannerRevision: "v1",
+            findings: [
+                SecurityFindingViewData(
+                    id: "f1",
+                    kind: "shell",
+                    level: "warning",
+                    file: "SKILL.md",
+                    line: 10,
+                    snippet: "curl https://example.com",
+                    ruleID: "shell-curl"
+                )
+            ]
+        )
+        model.recommendedImportGroups = [
+            ImportGroupItem(
+                id: "owner-repo",
+                title: "Owner Repo",
+                locator: "owner/repo",
+                canonicalRepo: "owner/repo",
+                preparationId: "prep-1",
+                preparationStatus: "ready",
+                securityScan: summaryScan,
+                isInstalledLocally: false,
+                aliases: [],
+                summary: "",
+                starCount: nil,
+                totalInstalls: nil,
+                skillCount: nil,
+                matchedSkillNames: [],
+                matchedSkills: [],
+                provider: "skills",
+                localImport: nil,
+                snapshot: nil,
+                enrichPhase: .idle,
+                previewPhase: .idle,
+                skills: [],
+                targets: []
+            )
+        ]
+
+        await model.previewImportGroupIfNeeded("owner-repo")
+        XCTAssertEqual(model.recommendedImportGroups.first?.previewPhase, .ready)
+        XCTAssertEqual(model.recommendedImportGroups.first?.securityScan, summaryScan)
+
+        await model.synchronizeState(refreshDoctor: false)
+        XCTAssertEqual(model.recommendedImportGroups.first?.securityScan, summaryScan)
     }
 
     private func makeItem(

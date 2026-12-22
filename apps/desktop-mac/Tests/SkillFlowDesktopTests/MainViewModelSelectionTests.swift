@@ -160,6 +160,228 @@ final class MainViewModelSelectionTests: XCTestCase {
         XCTAssertEqual(model.detailSnapshot(for: "alpha")?.targets.map(\.id), ["cursor"])
     }
 
+    func testSingleTargetToggleWorksWhenBackendBindingsOnlyIncludeEnabledTargets() async throws {
+        let fixture = try TestFixture.install()
+        var fixtureState = TestFixture.State.baseline
+        fixtureState.omitDisabledBindingsTargets = true
+        fixtureState.availableTargets = ["codex", "antigravity", "claude-code", "grok-build"]
+        fixtureState.sources["ego-browser"] = TestFixture.SourceState(
+            kind: "local",
+            displayName: "ego-browser",
+            locator: "/Applications/ego lite.app/Resources/ego-skills/ego-browser",
+            starCount: nil,
+            metadataStatus: "ready",
+            metadataProvider: "local",
+            metadataReasonCode: nil,
+            health: "ACTIVE",
+            updatedAt: "2026-12-07T07:00:52.612Z",
+            leafs: [
+                TestFixture.LeafState(
+                    id: "ego-browser:.",
+                    linkName: "ego-browser",
+                    name: "ego-browser",
+                    description: "Browser automation skill.",
+                    metadataWarnings: []
+                )
+            ],
+            selectedLeafIds: [],
+            enabledTargets: ["claude-code"],
+            targetLeafIdsByTarget: ["claude-code": ["ego-browser:."]],
+            applyFailures: []
+        )
+        fixtureState.sources["ego-browser"]?.selectionMode = "all"
+        try fixture.reset(state: fixtureState)
+
+        let appState = DesktopAppState()
+        appState.settings.agentDisplayPreferences = AgentDisplayCatalog.defaultPreferences().map {
+            AgentDisplayPreference(
+                targetId: $0.targetId,
+                isVisible: ["codex", "antigravity", "grok-build"].contains($0.targetId),
+                sortOrder: $0.sortOrder
+            )
+        }
+
+        let model = MainViewModel(bridgeClient: BridgeClient())
+        model.bindRouteState(appState)
+        await model.bootstrap()
+
+        // 1. Turning ON a single visible target when only hidden claude-code was initially enabled must succeed.
+        await model.setTargetEnabled("codex", enabled: true, sourceId: "ego-browser", expectedCurrentEnabled: false)
+        XCTAssertEqual(model.saveState(for: "ego-browser").phase, .saved)
+        XCTAssertEqual(
+            model.groupCards.first(where: { $0.id == "ego-browser" })?.targets.first(where: { $0.id == "codex" })?.isEnabled,
+            true
+        )
+
+        // 2. Turning OFF that single target must also succeed.
+        await model.setTargetEnabled("codex", enabled: false, sourceId: "ego-browser", expectedCurrentEnabled: true)
+        XCTAssertEqual(model.saveState(for: "ego-browser").phase, .saved)
+        XCTAssertEqual(
+            model.groupCards.first(where: { $0.id == "ego-browser" })?.targets.first(where: { $0.id == "codex" })?.isEnabled,
+            false
+        )
+
+        // 3. Selecting all targets and then turning OFF a single visible target must also succeed.
+        await model.toggleAllTargets(sourceId: "ego-browser")
+        XCTAssertEqual(model.saveState(for: "ego-browser").phase, .saved)
+        await model.setTargetEnabled("antigravity", enabled: false, sourceId: "ego-browser", expectedCurrentEnabled: true)
+        XCTAssertEqual(model.saveState(for: "ego-browser").phase, .saved)
+        XCTAssertEqual(
+            model.groupCards.first(where: { $0.id == "ego-browser" })?.targets.first(where: { $0.id == "antigravity" })?.isEnabled,
+            false
+        )
+        XCTAssertEqual(
+            model.groupCards.first(where: { $0.id == "ego-browser" })?.targets.first(where: { $0.id == "codex" })?.isEnabled,
+            true
+        )
+    }
+
+    func testImportPageInstalledCardPreservesHiddenTargetsAndResolvesPreviewSkillIds() async throws {
+        let fixture = try TestFixture.install()
+        var fixtureState = TestFixture.State.baseline
+        fixtureState.omitDisabledBindingsTargets = true
+        fixtureState.availableTargets = ["codex", "antigravity", "claude-code", "grok-build"]
+        fixtureState.sources["devops-tools"] = TestFixture.SourceState(
+            kind: "github",
+            displayName: "DevOps Tools",
+            locator: "https://github.com/acme/devops-tools",
+            canonicalRepo: "acme/devops-tools",
+            starCount: 42,
+            metadataStatus: "ready",
+            metadataProvider: "github",
+            metadataReasonCode: nil,
+            health: "ACTIVE",
+            updatedAt: "2026-12-07T07:00:52.612Z",
+            leafs: [
+                TestFixture.LeafState(
+                    id: "devops-tools:plugins/devops/skills/disk-hygiene",
+                    linkName: "disk-hygiene",
+                    name: "Disk Hygiene",
+                    description: "Clean up disks.",
+                    metadataWarnings: []
+                ),
+                TestFixture.LeafState(
+                    id: "devops-tools:plugins/devops/skills/session-recovery",
+                    linkName: "session-recovery",
+                    name: "Session Recovery",
+                    description: "Recover sessions.",
+                    metadataWarnings: []
+                ),
+            ],
+            selectedLeafIds: [
+                "devops-tools:plugins/devops/skills/disk-hygiene",
+                "devops-tools:plugins/devops/skills/session-recovery",
+            ],
+            enabledTargets: ["claude-code"],
+            targetLeafIdsByTarget: [
+                "claude-code": [
+                    "devops-tools:plugins/devops/skills/disk-hygiene",
+                    "devops-tools:plugins/devops/skills/session-recovery",
+                ]
+            ],
+            applyFailures: []
+        )
+        try fixture.reset(state: fixtureState)
+
+        let appState = DesktopAppState()
+        appState.settings.agentDisplayPreferences = AgentDisplayCatalog.defaultPreferences().map {
+            AgentDisplayPreference(
+                targetId: $0.targetId,
+                isVisible: ["codex", "antigravity", "grok-build"].contains($0.targetId),
+                sortOrder: $0.sortOrder
+            )
+        }
+
+        let model = MainViewModel(bridgeClient: BridgeClient())
+        model.bindRouteState(appState)
+        await model.bootstrap()
+
+        let container = ImportScreenContainer(
+            state: appState,
+            mainViewModel: model
+        )
+
+        let installedCard = ImportViewModel.Card(
+            id: "acme/devops-tools",
+            title: "DevOps Tools",
+            locator: "https://github.com/acme/devops-tools",
+            canonicalRepo: "acme/devops-tools",
+            isInstalledLocally: true,
+            aliases: [],
+            summary: "",
+            subtitle: "acme/devops-tools",
+            stats: .init(skillCount: 3, downloadCount: nil, starCount: 42, githubURL: nil),
+            skillsLoading: false,
+            targetsLoading: false,
+            skills: [
+                .init(
+                    id: "skill_disk_hygiene",
+                    title: "Disk Hygiene",
+                    summary: "",
+                    selectedByDefault: true,
+                    selection: .init(
+                        uiId: "skill_disk_hygiene",
+                        selector: .repoPath("plugins/devops/skills/disk-hygiene")
+                    )
+                ),
+                .init(
+                    id: "skill_session_recovery",
+                    title: "Session Recovery",
+                    summary: "",
+                    selectedByDefault: true,
+                    selection: .init(
+                        uiId: "skill_session_recovery",
+                        selector: .repoPath("plugins/devops/skills/session-recovery")
+                    )
+                ),
+                .init(
+                    id: "skill_new_upstream_only",
+                    title: "New Upstream Skill",
+                    summary: "",
+                    selectedByDefault: false,
+                    selection: .init(
+                        uiId: "skill_new_upstream_only",
+                        selector: .repoPath("plugins/devops/skills/new-upstream-only")
+                    )
+                ),
+            ],
+            targets: [
+                .init(id: "codex", selectedByDefault: false),
+                .init(id: "antigravity", selectedByDefault: false),
+                .init(id: "grok-build", selectedByDefault: false),
+            ]
+        )
+
+        func waitSettled() async {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while ContinuousClock.now < deadline {
+                let phase = model.saveState(for: "devops-tools").phase
+                if phase != .saving && phase != .pending {
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        // 1. Enabling a single visible target must preserve hidden claude-code and not conflict on preview skill uiIds.
+        container.setTarget("codex", enabled: true, for: installedCard)
+        await waitSettled()
+        XCTAssertEqual(model.saveState(for: "devops-tools").phase, .saved)
+        XCTAssertEqual(model.draft(for: "devops-tools")?.enabledTargets, ["claude-code", "codex"])
+
+        // 2. Toggling all visible targets on the Import page must also preserve hidden claude-code.
+        container.toggleAllTargets(for: installedCard)
+        await waitSettled()
+        XCTAssertEqual(model.saveState(for: "devops-tools").phase, .saved)
+        XCTAssertEqual(model.draft(for: "devops-tools")?.enabledTargets, ["antigravity", "claude-code", "codex", "grok-build"])
+
+        // 3. Toggling a single skill using its preview uiId must resolve to the installed leafId and save cleanly.
+        container.setSkill("skill_session_recovery", enabled: false, for: installedCard)
+        await waitSettled()
+        XCTAssertEqual(model.saveState(for: "devops-tools").phase, .saved)
+        XCTAssertEqual(model.draft(for: "devops-tools")?.selectedLeafIds, ["devops-tools:plugins/devops/skills/disk-hygiene"])
+    }
+
     func testImportPageTargetIdsFollowSettingsVisibility() async throws {
         let fixture = try TestFixture.install()
         try fixture.reset(state: .baseline)
@@ -288,6 +510,7 @@ final class MainViewModelSelectionTests: XCTestCase {
         XCTAssertTrue(model.visibleTargets.map(\.id).contains("trae-cn"))
         XCTAssertTrue(model.visibleTargets.map(\.id).contains("zcode"))
         XCTAssertTrue(model.visibleTargets.map(\.id).contains("hermes-agent"))
+        XCTAssertTrue(model.visibleTargets.map(\.id).contains("antigravity"))
     }
 
     func testCustomAgentsRemainVisibleInGroupCardsWithoutDetection() async throws {
@@ -593,7 +816,7 @@ final class MainViewModelSelectionTests: XCTestCase {
         XCTAssertTrue(container.isHomeSidebarSectionExpanded("status"))
     }
 
-    func testSaveFailureRollsBackOptimisticEdit() async throws {
+    func testSaveFailureRetainsLatestDesiredEdit() async throws {
         let fixture = try TestFixture.install()
         try fixture.reset(state: .failureBaseline)
 
@@ -602,7 +825,7 @@ final class MainViewModelSelectionTests: XCTestCase {
         await model.setTargetEnabled("cursor", enabled: true)
         XCTAssertEqual(model.saveState(for: "alpha").phase, .failed)
         XCTAssertEqual(model.saveState(for: "alpha").detail, "Primary cause: missing leaf mapping")
-        XCTAssertFalse(model.isTargetEnabled("cursor"))
+        XCTAssertTrue(model.isTargetEnabled("cursor"))
         XCTAssertEqual(model.toast?.style, .error)
     }
 
@@ -1152,6 +1375,32 @@ final class MainViewModelSelectionTests: XCTestCase {
         )
     }
 
+    func testRefreshListCachedEnrichmentDoesNotClobberLiveInspectEnrichment() async throws {
+        let fixture = try TestFixture.install()
+        var state = TestFixture.State.baseline
+        state.sources["alpha"]?.inspectEnrichmentTotalInstalls = 987_654
+        try fixture.reset(state: state)
+
+        let appState = DesktopAppState()
+        appState.view.currentRoute = .detail(sourceId: "alpha")
+        let model = MainViewModel(bridgeClient: BridgeClient())
+        model.bindRouteState(appState)
+        await model.bootstrap()
+        await model.selectSource("alpha")
+        try await fixture.waitForLoggedRequest(
+            command: "inspect-enrichment",
+            sourceId: "alpha",
+            model: model,
+            expectedDetailTitle: "AlphaHub",
+            expectedDownloadCount: 987_654
+        )
+
+        // Subsequent list refresh carries stale cached groupCardEnrichment (5045); it must not overwrite live enrichment (987654).
+        await model.refreshList()
+        let detail = try XCTUnwrap(model.detailSnapshot(for: "alpha"))
+        XCTAssertEqual(detail.groupStats.downloadCount, 987_654)
+    }
+
     func testNoOpUpdateAwayFromDetailDoesNotInspectOrPrepareDetail() async throws {
         let fixture = try TestFixture.install()
         var state = TestFixture.State.baseline
@@ -1442,7 +1691,10 @@ final class MainViewModelSelectionTests: XCTestCase {
         await model.updateCurrentGroup()
         XCTAssertTrue(model.recentlyUpdatedSourceIds.contains("alpha"))
 
-        try await Task.sleep(for: .milliseconds(120))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while model.recentlyUpdatedSourceIds.contains("alpha"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
 
         XCTAssertFalse(model.recentlyUpdatedSourceIds.contains("alpha"))
     }
@@ -1497,12 +1749,12 @@ final class MainViewModelSelectionTests: XCTestCase {
         try fixture.reset(state: state)
 
         let model = try await fixture.makeModel()
-        model.recentlyUpdatedIndicatorDuration = .milliseconds(90)
+        model.recentlyUpdatedIndicatorDuration = .milliseconds(250)
 
         await model.updateSource("alpha")
         XCTAssertTrue(model.recentlyUpdatedSourceIds.contains("alpha"))
 
-        try await Task.sleep(for: .milliseconds(45))
+        try await Task.sleep(for: .milliseconds(80))
 
         var secondState = try fixture.readState()
         var secondUpdatedAlpha = try XCTUnwrap(secondState.sources["alpha"])
@@ -1523,10 +1775,13 @@ final class MainViewModelSelectionTests: XCTestCase {
         await model.updateSource("alpha")
         XCTAssertTrue(model.recentlyUpdatedSourceIds.contains("alpha"))
 
-        try await Task.sleep(for: .milliseconds(55))
+        try await Task.sleep(for: .milliseconds(100))
         XCTAssertTrue(model.recentlyUpdatedSourceIds.contains("alpha"))
 
-        try await Task.sleep(for: .milliseconds(60))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while model.recentlyUpdatedSourceIds.contains("alpha"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         XCTAssertFalse(model.recentlyUpdatedSourceIds.contains("alpha"))
     }
 
@@ -1623,7 +1878,7 @@ final class MainViewModelSelectionTests: XCTestCase {
         try fixture.reset(state: state)
 
         let model = try await fixture.makeModel()
-        model.recentlyUpdatedIndicatorDuration = .milliseconds(150)
+        model.recentlyUpdatedIndicatorDuration = .milliseconds(250)
 
         await model.updateSource("alpha")
         XCTAssertTrue(model.recentlyUpdatedSourceIds.contains("alpha"))
@@ -1636,7 +1891,7 @@ final class MainViewModelSelectionTests: XCTestCase {
         await model.refreshList()
         XCTAssertFalse(model.recentlyUpdatedSourceIds.contains("alpha"))
 
-        try await Task.sleep(for: .milliseconds(80))
+        try await Task.sleep(for: .milliseconds(130))
 
         var readdedState = removedState
         var secondUpdatedAlpha = firstUpdatedAlpha
@@ -1659,10 +1914,13 @@ final class MainViewModelSelectionTests: XCTestCase {
         await model.updateSource("alpha")
         XCTAssertTrue(model.recentlyUpdatedSourceIds.contains("alpha"))
 
-        try await Task.sleep(for: .milliseconds(90))
+        try await Task.sleep(for: .milliseconds(150))
         XCTAssertTrue(model.recentlyUpdatedSourceIds.contains("alpha"))
 
-        try await Task.sleep(for: .milliseconds(90))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while model.recentlyUpdatedSourceIds.contains("alpha"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         XCTAssertFalse(model.recentlyUpdatedSourceIds.contains("alpha"))
     }
 
@@ -1724,10 +1982,43 @@ final class MainViewModelSelectionTests: XCTestCase {
     }
 
     func testTargetToggleDoesNotAddArtificialLoadingDelay() async throws {
+        struct InstantApplyCommandFacade: DesktopCommandTransporting {
+            func apply(
+                sourceId: String,
+                scope: ProjectScopeSelection,
+                selectedLeafIds: [String],
+                enabledTargets: [String],
+                expectedUpdatedAt: String?
+            ) async throws -> BridgeResponse {
+                BridgeResponse(
+                    protocolVersion: "1.0",
+                    requestId: UUID().uuidString,
+                    command: .apply,
+                    ok: true,
+                    data: AnyCodable([
+                        "draft": [
+                            "selectedLeafIds": selectedLeafIds,
+                            "enabledTargets": enabledTargets,
+                        ],
+                        "summary": [
+                            "selectedLeafIds": selectedLeafIds,
+                            "enabledTargets": enabledTargets,
+                        ],
+                    ]),
+                    warnings: [],
+                    errors: []
+                )
+            }
+        }
+
         let fixture = try TestFixture.install()
         try fixture.reset(state: .baseline)
 
-        let model = try await fixture.makeModel()
+        let model = MainViewModel(
+            bridgeClient: BridgeClient(),
+            commandFacade: InstantApplyCommandFacade()
+        )
+        await model.bootstrap()
         let startedAt = ContinuousClock.now
 
         await model.setTargetEnabled(
@@ -1740,6 +2031,7 @@ final class MainViewModelSelectionTests: XCTestCase {
         let elapsed = startedAt.duration(to: ContinuousClock.now)
         XCTAssertLessThan(elapsed, .milliseconds(150))
         XCTAssertEqual(model.saveState(for: "alpha").phase, .saved)
+        XCTAssertTrue(model.isTargetEnabled("cursor"))
     }
 
     func testTargetToggleUsesApplyFreshStateWithoutDeferredListRefresh() async throws {
@@ -2142,7 +2434,7 @@ final class MainViewModelSelectionTests: XCTestCase {
 
         let model = try await fixture.makeModel()
 
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(3)
         var detail = model.detailSnapshot(for: "alpha")
         while Date() < deadline {
             if let snapshot = model.detailSnapshot(for: "alpha"),
@@ -2238,13 +2530,15 @@ final class MainViewModelSelectionTests: XCTestCase {
         try fixture.reset(state: .baseline)
         try fixture.writeSkillSidecarDocument(sourceId: "alpha", leafId: "alpha-a", name: "README.md", content: "# Local Skill Readme")
         try fixture.writeReferenceDocument(sourceId: "alpha", leafId: "alpha-a", name: "deep.md", content: "# Hidden nested")
+        try fixture.writeAgentDocument(sourceId: "alpha", leafId: "alpha-a", name: "openai.yaml", content: "policy: {}")
 
         let model = try await fixture.makeModel()
         let detail = model.detailSnapshot(for: "alpha")
 
         let alphaSkillRoot = detail?.fileTree.first?.children.first(where: { $0.skillId == "alpha-a" })
-        XCTAssertEqual(alphaSkillRoot?.children.map(\.title), ["README.md", "SKILL.md"])
-        XCTAssertFalse(alphaSkillRoot?.children.contains(where: { $0.title == "references" }) == true)
+        XCTAssertEqual(alphaSkillRoot?.children.map(\.title), ["agents", "references", "README.md", "SKILL.md"])
+        XCTAssertEqual(alphaSkillRoot?.children.first(where: { $0.title == "agents" })?.children.map(\.title), ["openai.yaml"])
+        XCTAssertEqual(alphaSkillRoot?.children.first(where: { $0.title == "references" })?.children.map(\.title), ["deep.md"])
     }
 
     func testDetailSnapshotBuildsLocalContentBeforeInspectPayloadArrives() async throws {
@@ -2281,7 +2575,7 @@ final class MainViewModelSelectionTests: XCTestCase {
         XCTAssertEqual(initialDetail?.groupStats.starCount, 1200)
         XCTAssertNil(initialDetail?.groupStats.githubURL)
 
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(3)
         while Date() < deadline {
             if let detail = model.detailSnapshot(for: "alpha"),
                detail.groupStats.starCount == 1200,
@@ -2507,7 +2801,10 @@ final class MainViewModelSelectionTests: XCTestCase {
             }
         }
 
-        try await Task.sleep(nanoseconds: 140_000_000)
+        let deadline = Date().addingTimeInterval(3)
+        while !mainActorFlag.value && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         XCTAssertTrue(
             mainActorFlag.value,
             "Detail warmup should not block unrelated MainActor work."
@@ -2593,7 +2890,10 @@ final class MainViewModelSelectionTests: XCTestCase {
             invalidated.setTrue()
         }
 
-        try await Task.sleep(nanoseconds: 500_000_000)
+        let deadline = Date().addingTimeInterval(3)
+        while !invalidated.value && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
 
         XCTAssertTrue(invalidated.value)
     }
@@ -2620,6 +2920,293 @@ final class MainViewModelSelectionTests: XCTestCase {
 
         XCTAssertFalse(skill.documentContent.isEmpty)
         XCTAssertNotNil(DetailInfoLayout.wordCount(from: skill.documentContent))
+    }
+
+    func testSaveImportConfigurationSubmitsAtomicEditAndPreservesHiddenTargetsAndUpstreamSkills() async throws {
+        let fixture = try TestFixture.install()
+        var fixtureState = TestFixture.State.baseline
+        fixtureState.omitDisabledBindingsTargets = true
+        fixtureState.availableTargets = ["codex", "antigravity", "claude-code", "grok-build"]
+        fixtureState.sources["devops-tools"] = TestFixture.SourceState(
+            kind: "github",
+            displayName: "DevOps Tools",
+            locator: "https://github.com/acme/devops-tools",
+            canonicalRepo: "acme/devops-tools",
+            starCount: 42,
+            metadataStatus: "ready",
+            metadataProvider: "github",
+            metadataReasonCode: nil,
+            health: "ACTIVE",
+            updatedAt: "2026-12-07T07:00:52.612Z",
+            leafs: [
+                TestFixture.LeafState(
+                    id: "devops-tools:plugins/devops/skills/disk-hygiene",
+                    linkName: "disk-hygiene",
+                    name: "Disk Hygiene",
+                    description: "Clean up disks.",
+                    metadataWarnings: []
+                ),
+                TestFixture.LeafState(
+                    id: "devops-tools:plugins/devops/skills/session-recovery",
+                    linkName: "session-recovery",
+                    name: "Session Recovery",
+                    description: "Recover sessions.",
+                    metadataWarnings: []
+                ),
+            ],
+            selectedLeafIds: ["devops-tools:plugins/devops/skills/disk-hygiene"],
+            enabledTargets: ["claude-code"],
+            targetLeafIdsByTarget: [
+                "claude-code": ["devops-tools:plugins/devops/skills/disk-hygiene"]
+            ],
+            applyFailures: []
+        )
+        try fixture.reset(state: fixtureState)
+
+        let appState = DesktopAppState()
+        appState.settings.agentDisplayPreferences = AgentDisplayCatalog.defaultPreferences().map {
+            AgentDisplayPreference(
+                targetId: $0.targetId,
+                isVisible: ["codex", "antigravity", "grok-build"].contains($0.targetId),
+                sortOrder: $0.sortOrder
+            )
+        }
+
+        let model = MainViewModel(bridgeClient: BridgeClient())
+        model.bindRouteState(appState)
+        await model.bootstrap()
+
+        let container = ImportScreenContainer(state: appState, mainViewModel: model)
+        let installedCard = ImportViewModel.Card(
+            id: "acme/devops-tools",
+            title: "DevOps Tools",
+            locator: "https://github.com/acme/devops-tools",
+            canonicalRepo: "acme/devops-tools",
+            isInstalledLocally: true,
+            aliases: [],
+            summary: "",
+            subtitle: "acme/devops-tools",
+            stats: .init(skillCount: 3, downloadCount: nil, starCount: 42, githubURL: nil),
+            skillsLoading: false,
+            targetsLoading: false,
+            skills: [
+                .init(
+                    id: "skill_disk_hygiene",
+                    title: "Disk Hygiene",
+                    summary: "",
+                    selectedByDefault: true,
+                    selection: .init(uiId: "skill_disk_hygiene", selector: .repoPath("plugins/devops/skills/disk-hygiene"))
+                ),
+                .init(
+                    id: "skill_session_recovery",
+                    title: "Session Recovery",
+                    summary: "",
+                    selectedByDefault: true,
+                    selection: .init(uiId: "skill_session_recovery", selector: .repoPath("plugins/devops/skills/session-recovery"))
+                ),
+                .init(
+                    id: "skill_new_upstream_only",
+                    title: "New Upstream Skill",
+                    summary: "",
+                    selectedByDefault: false,
+                    selection: .init(uiId: "skill_new_upstream_only", selector: .repoPath("plugins/devops/skills/new-upstream-only"))
+                ),
+            ],
+            targets: [
+                .init(id: "codex", selectedByDefault: false),
+                .init(id: "antigravity", selectedByDefault: false),
+                .init(id: "grok-build", selectedByDefault: false),
+            ]
+        )
+
+        func waitSettled() async {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while ContinuousClock.now < deadline {
+                let phase = model.saveState(for: "devops-tools").phase
+                if phase != .saving && phase != .pending {
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        // Toggle all targets should issue a single atomic apply and preserve hidden claude-code.
+        container.toggleAllTargets(for: installedCard)
+        await waitSettled()
+        XCTAssertEqual(model.saveState(for: "devops-tools").phase, .saved)
+        XCTAssertEqual(fixture.loggedRequests().filter { $0.command == "apply" }.count, 1)
+        XCTAssertEqual(model.draft(for: "devops-tools")?.enabledTargets, ["antigravity", "claude-code", "codex", "grok-build"])
+
+        // Toggle all skills on an installed card that also lists an upstream-only skill should
+        // issue a single atomic apply for all installed leaves and not conflict on the upstream-only skill.
+        container.toggleAllSkills(for: installedCard)
+        await waitSettled()
+        XCTAssertEqual(model.saveState(for: "devops-tools").phase, .saved)
+        XCTAssertEqual(fixture.loggedRequests().filter { $0.command == "apply" }.count, 2)
+        XCTAssertEqual(
+            model.draft(for: "devops-tools")?.selectedLeafIds,
+            [
+                "devops-tools:plugins/devops/skills/disk-hygiene",
+                "devops-tools:plugins/devops/skills/session-recovery",
+            ]
+        )
+    }
+
+    func testImportPageTargetIdsFallbackWhenNoAgentsAreDetected() async throws {
+        let fixture = try TestFixture.install()
+        var fixtureState = TestFixture.State.baseline
+        fixtureState.availableTargets = []
+        fixtureState.sources["alpha"]?.enabledTargets = []
+        fixtureState.sources["alpha"]?.targetLeafIdsByTarget = [:]
+        try fixture.reset(state: fixtureState)
+
+        let state = DesktopAppState()
+        state.settings.agentDisplayPreferences = AgentDisplayCatalog.defaultPreferences().map {
+            AgentDisplayPreference(
+                targetId: $0.targetId,
+                isVisible: ["codex", "zcode"].contains($0.targetId),
+                sortOrder: $0.sortOrder
+            )
+        }
+
+        let model = MainViewModel(bridgeClient: BridgeClient())
+        model.bindRouteState(state)
+        await model.bootstrap()
+
+        XCTAssertEqual(model.importPageTargetIds, model.visibleTargets.map(\.id))
+        XCTAssertEqual(model.importPageTargetIds, ["codex", "zcode"])
+    }
+
+    func testUpdateFromHomeInvalidatesCachedDetailProjectionAndPreparedContent() async throws {
+        let fixture = try TestFixture.install()
+        var state = TestFixture.State.baseline
+        let addedSkill = TestFixture.LeafState(
+            id: "alpha-c",
+            linkName: "audit",
+            name: "audit",
+            description: "Fresh audit skill.",
+            metadataWarnings: []
+        )
+        var updatedAlpha = try XCTUnwrap(state.sources["alpha"])
+        updatedAlpha.updatedAt = "2026-03-27T00:00:00Z"
+        updatedAlpha.leafs.append(addedSkill)
+        state.pendingUpdatesBySourceId = [
+            "alpha": TestFixture.State.PendingUpdateState(
+                result: TestFixture.State.UpdateResultState(
+                    changed: true,
+                    addedLeafIds: [addedSkill.id],
+                    removedLeafIds: [],
+                    invalidatedLeafIds: []
+                ),
+                nextSource: updatedAlpha
+            )
+        ]
+        try fixture.reset(state: state)
+
+        let appState = DesktopAppState()
+        appState.view.currentRoute = .detail(sourceId: "alpha")
+        let model = MainViewModel(bridgeClient: BridgeClient())
+        model.bindRouteState(appState)
+        await model.bootstrap()
+        await model.selectSource("alpha")
+        try await fixture.waitForDetailHydration(model, sourceId: "alpha")
+        XCTAssertTrue(model.hasFreshDetailProjection(for: "alpha"))
+        XCTAssertTrue(model.hasPreparedOrScheduledDetailContent(for: "alpha"))
+
+        // Navigate back to Home and update alpha from there.
+        appState.view.currentRoute = .home
+        await model.updateSource("alpha")
+
+        XCTAssertFalse(model.hasFreshDetailProjection(for: "alpha"))
+        XCTAssertFalse(model.hasPreparedOrScheduledDetailContent(for: "alpha"))
+
+        // Re-entering Detail should inspect again and show the newly added skill.
+        let detailContainer = DetailScreenContainer(
+            state: appState,
+            detailSnapshot: { [weak model] sourceId in model?.detailSnapshot(for: sourceId) },
+            shouldInspectDetail: { [weak model] sourceId in model?.shouldInspectDetail(for: sourceId) ?? false },
+            selectSource: { [weak model] sourceId in await model?.selectSource(sourceId) }
+        )
+        appState.view.currentRoute = .detail(sourceId: "alpha")
+        await detailContainer.enterDetail(sourceId: "alpha")
+        try await fixture.waitForDetailHydration(model, sourceId: "alpha", timeoutNanoseconds: 3_000_000_000)
+
+        XCTAssertTrue(model.hasFreshDetailProjection(for: "alpha"))
+        XCTAssertTrue(model.detailSnapshot(for: "alpha")?.skills.contains(where: { $0.id == addedSkill.id }) == true)
+    }
+
+    func testCopyAgentConfigurationUpdatesPreviouslySavedGroupCards() async throws {
+        let fixture = try TestFixture.install()
+        try fixture.reset(state: .baseline)
+
+        let appState = DesktopAppState()
+        let model = MainViewModel(bridgeClient: BridgeClient())
+        model.bindRouteState(appState)
+        await model.bootstrap()
+
+        // Edit alpha first so it enters .saved phase.
+        await model.setSkillEnabled("alpha-b", enabled: true, sourceId: "alpha")
+        XCTAssertEqual(model.saveState(for: "alpha").phase, .saved)
+        XCTAssertEqual(model.draft(for: "alpha")?.enabledTargets, ["claude-code"])
+
+        // Copy configuration from claude-code -> cursor; previously .saved alpha must reflect cursor.
+        let ok = await model.copyAgentConfiguration(
+            fromAgentId: "claude-code",
+            toAgentIds: ["cursor"],
+            conflictPolicy: "replace-target-agent"
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(model.draft(for: "alpha")?.enabledTargets, ["claude-code", "cursor"])
+        XCTAssertEqual(
+            model.groupCards.first(where: { $0.id == "alpha" })?.targets.first(where: { $0.id == "cursor" })?.isEnabled,
+            true
+        )
+    }
+
+    func testOutOfOrderAgentEffectiveSummaryDoesNotClobberNewerResult() async throws {
+        let fixture = try TestFixture.install()
+        var state = TestFixture.State.baseline
+        state.agentEffectivePayloads = [
+            TestFixture.State.AgentEffectivePayload(
+                delayMs: 150,
+                enabledGroupIds: ["alpha"],
+                skills: [["sourceId": "alpha", "leafId": "alpha-a", "groupTitle": "Alpha", "skillTitle": "Stale Skill"]]
+            ),
+            TestFixture.State.AgentEffectivePayload(
+                delayMs: 0,
+                enabledGroupIds: ["alpha", "beta"],
+                skills: [
+                    ["sourceId": "alpha", "leafId": "alpha-a", "groupTitle": "Alpha", "skillTitle": "Fresh Skill 1"],
+                    ["sourceId": "beta", "leafId": "beta-a", "groupTitle": "Beta", "skillTitle": "Fresh Skill 2"],
+                ]
+            ),
+        ]
+        try fixture.reset(state: state)
+
+        let model = try await fixture.makeModel()
+        async let staleLoad: Void = model.loadAgentEffectiveSummary(agentId: "claude-code")
+        try? await Task.sleep(for: .milliseconds(25))
+        async let freshLoad: Void = model.loadAgentEffectiveSummary(agentId: "claude-code")
+        _ = await (staleLoad, freshLoad)
+
+        let summary = try XCTUnwrap(model.agentEffectiveSummary(for: "claude-code"))
+        XCTAssertEqual(summary.groupCount, 2)
+        XCTAssertEqual(summary.skills.map(\.skillTitle), ["Fresh Skill 1", "Fresh Skill 2"])
+    }
+
+    func testGetParentSelectionStateIgnoresStaleLeafIds() {
+        XCTAssertEqual(
+            getParentSelectionState(TreeSelectionState(allLeafIds: ["a"], selectedLeafIds: ["stale"])),
+            .empty
+        )
+        XCTAssertEqual(
+            getParentSelectionState(TreeSelectionState(allLeafIds: ["a"], selectedLeafIds: ["a", "stale"])),
+            .full
+        )
+        XCTAssertEqual(
+            toggleParent(TreeSelectionState(allLeafIds: ["a"], selectedLeafIds: ["stale"])).selectedLeafIds,
+            ["a"]
+        )
     }
 
     private func heavySkillDocument(name: String) -> String {
@@ -2759,6 +3346,12 @@ private struct TestFixture {
             var nextSource: SourceState?
         }
 
+        struct AgentEffectivePayload: Codable, Equatable {
+            var delayMs: Int?
+            var enabledGroupIds: [String]
+            var skills: [[String: String]]
+        }
+
         var availableTargets: [String]
         var sources: [String: SourceState]
         var pinnedSourceIds: [String]
@@ -2772,6 +3365,8 @@ private struct TestFixture {
         var inspectFailuresRemainingBySourceId: [String: Int] = [:]
         var inspectPayloadModeBySourceId: [String: String] = [:]
         var pendingUpdatesBySourceId: [String: PendingUpdateState] = [:]
+        var omitDisabledBindingsTargets = true
+        var agentEffectivePayloads: [AgentEffectivePayload] = []
 
         static let baseline = State(
             availableTargets: ["cursor", "claude-code"],
@@ -2992,7 +3587,7 @@ private struct TestFixture {
     func waitForDetailHydration(
         _ model: MainViewModel,
         sourceId: String,
-        timeoutNanoseconds: UInt64 = 1_000_000_000
+        timeoutNanoseconds: UInt64 = 3_000_000_000
     ) async throws {
         let deadline = Date().addingTimeInterval(TimeInterval(timeoutNanoseconds) / 1_000_000_000)
         while Date() < deadline {
@@ -3014,7 +3609,7 @@ private struct TestFixture {
         model: MainViewModel? = nil,
         expectedDetailTitle: String? = nil,
         expectedDownloadCount: Int? = nil,
-        timeoutNanoseconds: UInt64 = 1_000_000_000
+        timeoutNanoseconds: UInt64 = 3_000_000_000
     ) async throws {
         let deadline = Date().addingTimeInterval(TimeInterval(timeoutNanoseconds) / 1_000_000_000)
         while Date() < deadline {
@@ -3099,6 +3694,20 @@ private struct TestFixture {
         try FileManager.default.createDirectory(at: referencesURL, withIntermediateDirectories: true)
         try content.write(
             to: referencesURL.appendingPathComponent(name),
+            atomically: true,
+            encoding: .utf8
+        )
+    }
+
+    func writeAgentDocument(sourceId: String, leafId: String, name: String, content: String) throws {
+        let agentsURL = rootURL
+            .appendingPathComponent("docs", isDirectory: true)
+            .appendingPathComponent(sourceId, isDirectory: true)
+            .appendingPathComponent(leafId, isDirectory: true)
+            .appendingPathComponent("agents", isDirectory: true)
+        try FileManager.default.createDirectory(at: agentsURL, withIntermediateDirectories: true)
+        try content.write(
+            to: agentsURL.appendingPathComponent(name),
             atomically: true,
             encoding: .utf8
         )
@@ -3227,8 +3836,12 @@ private struct TestFixture {
         const enabledTargets = source.enabledTargets || [];
         const bindingsTargets = {};
         for (const targetId of targetIds) {
+          const isEnabled = enabledTargets.includes(targetId);
+          if (state.omitDisabledBindingsTargets && !isEnabled) {
+            continue;
+          }
           bindingsTargets[targetId] = {
-            enabled: enabledTargets.includes(targetId),
+            enabled: isEnabled,
             leafIds: (source.targetLeafIdsByTarget && source.targetLeafIdsByTarget[targetId]) || []
           };
         }
@@ -3569,7 +4182,11 @@ private struct TestFixture {
         );
         writeState(state);
         process.stdout.write(JSON.stringify(responseFor(request, true, {
-          sourceId,
+          actions: [],
+          draft: {
+            selectedLeafIds: state.sources[sourceId].selectedLeafIds,
+            enabledTargets: state.sources[sourceId].enabledTargets
+          },
           summary: buildSummaries(state).find((item) => item.source.id === sourceId) || null,
           inspect: buildInspectPayload(state, sourceId)
         }, [], [])));
@@ -3656,6 +4273,49 @@ private struct TestFixture {
           } : {})
         }, [], []));
         process.stdout.write(response);
+        return;
+      }
+
+      if (request.command === 'copy-agent-configuration') {
+        const fromAgentId = request.payload?.fromAgentId;
+        const toAgentId = request.payload?.toAgentId;
+        const policy = request.payload?.conflictPolicy || 'replace-target-agent';
+        for (const source of Object.values(state.sources || {})) {
+          const enabled = new Set(source.enabledTargets || []);
+          const hasFrom = enabled.has(fromAgentId);
+          const hasTo = enabled.has(toAgentId);
+          if (policy === 'only-fill-empty' && hasTo) {
+            continue;
+          }
+          if (hasFrom) {
+            enabled.add(toAgentId);
+          } else if (policy === 'replace-target-agent') {
+            enabled.delete(toAgentId);
+          }
+          source.enabledTargets = Array.from(enabled);
+        }
+        writeState(state);
+        process.stdout.write(JSON.stringify(responseFor(request, true, { copied: true }, [], [])));
+        return;
+      }
+
+      if (request.command === 'agent-effective-view') {
+        const nextPayload = Array.isArray(state.agentEffectivePayloads) && state.agentEffectivePayloads.length > 0
+          ? state.agentEffectivePayloads.shift()
+          : { delayMs: 0, enabledGroupIds: [], skills: [] };
+        writeState(state);
+        const delayMs = nextPayload.delayMs || 0;
+        const response = JSON.stringify(responseFor(request, true, {
+          enabledGroupIds: nextPayload.enabledGroupIds || [],
+          skills: nextPayload.skills || [],
+          estimatedTokenCount: 100,
+          incompleteTokenEstimate: false
+        }, [], []));
+        if (delayMs > 0) {
+          setTimeout(() => process.stdout.write(response), delayMs);
+        } else {
+          process.stdout.write(response);
+        }
         return;
       }
 

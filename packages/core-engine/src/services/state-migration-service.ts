@@ -502,6 +502,12 @@ function readRecentProjects(input: unknown): Array<Record<string, unknown>> {
     if (Array.isArray(project.tools)) {
       record.tools = project.tools.filter((value): value is string => typeof value === "string");
     }
+    if (typeof project.pathStatus === "string") {
+      record.pathStatus = project.pathStatus;
+    }
+    if (typeof project.lastSeenAt === "string") {
+      record.lastSeenAt = project.lastSeenAt;
+    }
     return [record];
   });
 }
@@ -963,6 +969,7 @@ function rewriteProjections(
     const sourceId = typeof projection.sourceId === "string" ? projection.sourceId : "";
     const leafId = typeof projection.leafId === "string" ? projection.leafId : "";
     return {
+      ...(typeof projection.projectId === "string" ? { projectId: projection.projectId } : {}),
       target: projection.target,
       sourceId,
       leafId: memberLeafIdByLegacyRef.get(legacyRefKey(sourceId, leafId)) ?? leafId,

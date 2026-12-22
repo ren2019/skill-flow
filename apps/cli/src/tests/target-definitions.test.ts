@@ -58,6 +58,16 @@ describe("target definitions", () => {
       expect(TARGET_DOCUMENTED_GLOBAL_PATHS[target]).toBe(`~/${globalPath}/`);
       expect(TARGET_DOCUMENTED_PROJECT_PATHS[target]).toBe(`${projectPath}/`);
     }
+
+    expect(getTargetDetectionCandidates("antigravity")).toContain(
+      path.join(os.homedir(), ".gemini", "config"),
+    );
+    expect(getTargetDetectionCandidates("antigravity")).toContain(
+      path.join(os.homedir(), ".gemini", "antigravity"),
+    );
+    expect(getTargetWriteRootCandidates("antigravity")).toEqual([
+      path.join(os.homedir(), ".gemini", "config", "skills"),
+    ]);
   });
 
   test("includes config-based OpenCode skills directory in default detection paths", () => {
@@ -427,5 +437,24 @@ describe("target definitions", () => {
       isMutable: true,
     });
     expect(getMergedTargetDefinitionById("missing", [customTarget])).toBeUndefined();
+  });
+
+  test("resolves mutable built-in strategy overrides and locks OpenClaw to copy", () => {
+    const merged = getMergedTargetDefinitions([], undefined, {
+      codex: { strategy: "copy", updatedAt: "2026-12-07T00:00:00.000Z", reason: "user" },
+      openclaw: { strategy: "symlink", updatedAt: "2026-12-07T00:00:00.000Z", reason: "user" },
+    });
+
+    expect(merged.find((target) => target.id === "codex")).toMatchObject({
+      strategy: "copy",
+      strategyOrigin: "user-override",
+      isStrategyMutable: true,
+    });
+    expect(merged.find((target) => target.id === "openclaw")).toMatchObject({
+      strategy: "copy",
+      strategyOrigin: "builtin-default",
+      isStrategyMutable: false,
+      copyWhy: expect.any(String),
+    });
   });
 });

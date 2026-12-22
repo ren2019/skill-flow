@@ -176,6 +176,7 @@ enum GroupCardDisplayMode: Equatable {
     case menuCompact
     case importSearch
     case importRecommendation
+    case localDiscovery
 
     struct PresentationProfile: Equatable {
         let scale: GroupCardScale
@@ -277,7 +278,25 @@ enum GroupCardDisplayMode: Equatable {
                 reservesMinimumHeight: true,
                 showsLoadingStatPlaceholders: true
             )
+        case .localDiscovery:
+            return PresentationProfile(
+                scale: .home,
+                showsSubtitle: true,
+                showsMetaLine: true,
+                showsSectionTitles: true,
+                supportsCollapsedSkills: false,
+                usesPlainPrimaryActionIcon: false,
+                busyMessageStyle: .downloading,
+                showsHeaderDivider: true,
+                showsSummaryDivider: true,
+                reservesMinimumHeight: true,
+                showsLoadingStatPlaceholders: false
+            )
         }
+    }
+
+    var isLocalDiscovery: Bool {
+        self == .localDiscovery
     }
 
     var scale: GroupCardScale {
@@ -345,6 +364,51 @@ struct SharedGroupCard: View {
         case localFile
     }
 
+    struct LocalDiscoveryFooterConfig: Equatable {
+        struct VersionChoice: Equatable, Identifiable {
+            let id: String
+            let title: String
+        }
+
+        let isManaged: Bool
+        let manageTitle: String
+        let manageHelpText: String?
+        let isManageDisabled: Bool
+        let statusText: String?
+        let isConflict: Bool
+        let versionChoices: [VersionChoice]
+        let selectedChoiceId: String?
+        let showsLinkAction: Bool
+        let showsIgnoreAction: Bool
+    }
+
+    struct StatusBadgeDetail: Equatable {
+        enum Kind: Equatable {
+            case security
+            case diagnostic
+        }
+
+        struct FindingLine: Equatable, Identifiable {
+            let id: String
+            let kindLabel: String
+            let location: String
+        }
+
+        let kind: Kind
+        let findings: [FindingLine]
+        let isPartialCoverage: Bool
+    }
+
+    private typealias RowItem = (
+        id: String,
+        label: String,
+        shortLabel: String,
+        isEnabled: Bool,
+        sourceTitle: String?,
+        highlightQuery: String?,
+        privateNote: String?
+    )
+
     @Environment(\.locale) private var locale
     let card: GroupCardModel
     let theme: DesktopThemeMode
@@ -369,6 +433,7 @@ struct SharedGroupCard: View {
     let actionButtonIcon: ActionIcon
     let isActionButtonDisabled: Bool
     let onActionButton: (() -> Void)?
+    let onRetryConfiguration: (() -> Void)?
     let groupTagItems: [GroupTagDisplayItem]
     let groupTagSuggestions: [GroupTagDisplayItem]
     let canCreateGroupTag: Bool
@@ -378,6 +443,14 @@ struct SharedGroupCard: View {
     let onSelectGroupTag: ((GroupTagDisplayItem) -> Void)?
     let recommendationBadgeItems: [ImportViewModel.RecommendationBadgeItem]
     let recommendationDescription: String?
+    let headerMetaHelpText: String?
+    let localDiscoveryFooter: LocalDiscoveryFooterConfig?
+    let statusBadgeDetail: StatusBadgeDetail?
+    let onSelectLocalChoice: ((String) -> Void)?
+    let onLocalLinkAction: (() -> Void)?
+    let onLocalIgnoreAction: (() -> Void)?
+    let onInspectStatusBadge: (() -> Void)?
+    private let handlerPresenceMask: UInt8
 
     @State private var isActionMenuOpen = false
     @State private var isActionButtonHovered = false
@@ -385,8 +458,17 @@ struct SharedGroupCard: View {
     @State private var isDeletingTags = false
     @State private var actionMenuPlacement: GroupCardActionMenuPlacement = .below
     @State private var actionButtonFrame: CGRect = .zero
+    @State private var openOverflowSection: BodySection?
+
+    private static let decimalNumberFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        return formatter
+    }()
 
     private let actionMenuWidth: CGFloat = 176
+    private let overflowPopoverWidth: CGFloat = 320
+    private let overflowPopoverMaxHeight: CGFloat = 280
 
     init(
         card: GroupCardModel,
@@ -412,6 +494,7 @@ struct SharedGroupCard: View {
         actionButtonIcon: ActionIcon = .import,
         isActionButtonDisabled: Bool = false,
         onActionButton: (() -> Void)? = nil,
+        onRetryConfiguration: (() -> Void)? = nil,
         groupTagItems: [GroupTagDisplayItem] = [],
         groupTagSuggestions: [GroupTagDisplayItem] = [],
         canCreateGroupTag: Bool = false,
@@ -420,7 +503,14 @@ struct SharedGroupCard: View {
         onDeleteGroupTag: ((String) -> Void)? = nil,
         onSelectGroupTag: ((GroupTagDisplayItem) -> Void)? = nil,
         recommendationBadgeItems: [ImportViewModel.RecommendationBadgeItem] = [],
-        recommendationDescription: String? = nil
+        recommendationDescription: String? = nil,
+        headerMetaHelpText: String? = nil,
+        localDiscoveryFooter: LocalDiscoveryFooterConfig? = nil,
+        statusBadgeDetail: StatusBadgeDetail? = nil,
+        onSelectLocalChoice: ((String) -> Void)? = nil,
+        onLocalLinkAction: (() -> Void)? = nil,
+        onLocalIgnoreAction: (() -> Void)? = nil,
+        onInspectStatusBadge: (() -> Void)? = nil
     ) {
         self.card = card
         self.theme = theme
@@ -445,6 +535,7 @@ struct SharedGroupCard: View {
         self.actionButtonIcon = actionButtonIcon
         self.isActionButtonDisabled = isActionButtonDisabled
         self.onActionButton = onActionButton
+        self.onRetryConfiguration = onRetryConfiguration
         self.groupTagItems = groupTagItems
         self.groupTagSuggestions = groupTagSuggestions
         self.canCreateGroupTag = canCreateGroupTag
@@ -454,6 +545,23 @@ struct SharedGroupCard: View {
         self.onSelectGroupTag = onSelectGroupTag
         self.recommendationBadgeItems = recommendationBadgeItems
         self.recommendationDescription = recommendationDescription
+        self.headerMetaHelpText = headerMetaHelpText
+        self.localDiscoveryFooter = localDiscoveryFooter
+        self.statusBadgeDetail = statusBadgeDetail
+        self.onSelectLocalChoice = onSelectLocalChoice
+        self.onLocalLinkAction = onLocalLinkAction
+        self.onLocalIgnoreAction = onLocalIgnoreAction
+        self.onInspectStatusBadge = onInspectStatusBadge
+        var mask: UInt8 = 0
+        if onOpen != nil { mask |= 1 << 0 }
+        if onRename != nil { mask |= 1 << 1 }
+        if onActionButton != nil { mask |= 1 << 2 }
+        if onRetryConfiguration != nil { mask |= 1 << 3 }
+        if onCreateGroupTag != nil { mask |= 1 << 4 }
+        if onDeleteGroupTag != nil { mask |= 1 << 5 }
+        if onSelectGroupTag != nil { mask |= 1 << 6 }
+        if onInspectStatusBadge != nil { mask |= 1 << 7 }
+        self.handlerPresenceMask = mask
     }
 
     private var scale: GroupCardScale {
@@ -461,11 +569,23 @@ struct SharedGroupCard: View {
     }
 
     private var isSaving: Bool {
-        card.saveState.phase == .saving
+        card.saveState.phase == .saving || card.saveState.phase == .pending
+    }
+
+    private var isOperationBusy: Bool {
+        isUpdating || isQueued
+    }
+
+    private var isConfigurationReadOnly: Bool {
+        card.saveState.phase == .readOnly
+    }
+
+    private var configurationNeedsRetry: Bool {
+        card.saveState.phase == .failed || card.saveState.phase == .conflicted
     }
 
     private var isBusy: Bool {
-        isSaving || isUpdating || isQueued
+        isOperationBusy
     }
 
     private var originalNameHelpText: String? {
@@ -473,7 +593,8 @@ struct SharedGroupCard: View {
     }
 
     private var busyContentOpacity: Double {
-        isBusy ? 0.34 : 1.0
+        guard isBusy else { return 1.0 }
+        return displayMode.isLocalDiscovery ? 1.0 : 0.34
     }
 
     private var shouldShowPinnedIcon: Bool {
@@ -494,16 +615,22 @@ struct SharedGroupCard: View {
             ForEach(Self.contentSectionOrder(showsSummary: showsSummary, displayMode: displayMode, skillsCollapsed: skillsCollapsed), id: \.self) { section in
                 switch section {
                 case .agents:
-                    cardRow(
-                        title: t("common.section.agents"),
-                        selection: card.targetSelection,
-                        items: card.targets.map { ($0.id, $0.label, $0.shortLabel, $0.isEnabled, nil, nil) },
-                        compact: true,
-                        loading: card.targetsLoading,
-                        onToggleAll: onToggleAllTargets,
-                        action: onToggleTarget
-                    )
-                    .padding(.horizontal, -scale.cardInset)
+                    if !displayMode.isLocalDiscovery || !card.targets.isEmpty {
+                        cardRow(
+                            section: .agents,
+                            title: displayMode.isLocalDiscovery
+                                ? t("import.local.discovery.source_agents")
+                                : t("common.section.agents"),
+                            selection: card.targetSelection,
+                            items: card.targets.map { ($0.id, $0.label, $0.shortLabel, $0.isEnabled, nil, nil, nil) },
+                            compact: true,
+                            loading: card.targetsLoading,
+                            isReadOnly: displayMode.isLocalDiscovery,
+                            onToggleAll: onToggleAllTargets,
+                            action: onToggleTarget
+                        )
+                        .padding(.horizontal, -scale.cardInset)
+                    }
                 case .skills:
                     skillsSection
                         .padding(.horizontal, -scale.cardInset)
@@ -516,11 +643,27 @@ struct SharedGroupCard: View {
                     }
                 }
             }
+            if displayMode.isLocalDiscovery {
+                Spacer(minLength: 0)
+                if let footer = localDiscoveryFooter {
+                    dashedDivider
+                    localDiscoveryFooterSection(footer)
+                }
+            }
+        }
+        .onChange(of: skillsCollapsed) { _, collapsed in
+            if collapsed, openOverflowSection == .skills {
+                openOverflowSection = nil
+            }
         }
         .opacity(busyContentOpacity)
-        .blur(radius: isBusy ? 0.8 : 0)
+        .modifier(ConditionalBlurModifier(isBlurred: isBusy && !displayMode.isLocalDiscovery, radius: 0.8))
         .padding(scale.cardInset)
-        .frame(minHeight: minimumHeight, alignment: .topLeading)
+        .frame(
+            minHeight: minimumHeight,
+            maxHeight: displayMode.isLocalDiscovery ? .infinity : nil,
+            alignment: .topLeading
+        )
         .background(AppTheme.groupCardFill(for: theme))
         .clipShape(RoundedRectangle(cornerRadius: scale.cornerRadius))
         .overlay {
@@ -534,26 +677,26 @@ struct SharedGroupCard: View {
             isEnabled: clickPolicy.allowsWholeCardTap && onOpen != nil && !isBusy
         )
         .contentShape(RoundedRectangle(cornerRadius: scale.cornerRadius))
-        .gesture(
-            TapGesture().onEnded {
-                guard clickPolicy.allowsWholeCardTap, !isBusy else { return }
-                onOpen?()
-            },
-            including: clickPolicy.allowsWholeCardTap ? .gesture : .none
+        .modifier(
+            CardOpenGestureModifier(
+                isEnabled: clickPolicy.allowsWholeCardTap && onOpen != nil,
+                isBusy: isBusy,
+                onOpen: onOpen
+            )
         )
-        .onReceive(NotificationCenter.default.publisher(for: .groupTagEditorRequested)) { notification in
-            guard let sourceId = notification.userInfo?["sourceId"] as? String, sourceId != card.id else {
-                return
+        .background {
+            if isEditingTags || isDeletingTags {
+                GroupTagEditorNotificationObserver(
+                    sourceId: card.id,
+                    onDismiss: {
+                        isEditingTags = false
+                        isDeletingTags = false
+                    }
+                )
             }
-            isEditingTags = false
-            isDeletingTags = false
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .groupTagEditorDismissRequested)) { _ in
-            isEditingTags = false
-            isDeletingTags = false
         }
         .overlay {
-            if isBusy {
+            if isBusy && displayMode.busyMessageStyle != .downloading {
                 RoundedRectangle(cornerRadius: scale.cornerRadius)
                     .fill(Self.busyOverlayScrimColor(for: theme))
                     .overlay {
@@ -577,46 +720,141 @@ struct SharedGroupCard: View {
                         )
                     }
                     .allowsHitTesting(false)
+            } else if isSaving && displayMode.busyMessageStyle != .downloading {
+                VStack {
+                    Spacer(minLength: 0)
+                    HStack {
+                        Spacer(minLength: 0)
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(AppTheme.textPrimary(for: theme))
+                            Text(loadingMessage)
+                                .font(.system(size: max(10, scale.metaSize - 1), weight: .semibold))
+                        }
+                        .foregroundStyle(AppTheme.textPrimary(for: theme))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Self.busyOverlayBadgeBackground(for: theme))
+                        .clipShape(Capsule())
+                        .overlay {
+                            Capsule()
+                                .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+                        }
+                        .shadow(
+                            color: Self.busyOverlayBadgeShadowColor(for: theme),
+                            radius: 6,
+                            x: 0,
+                            y: 2
+                        )
+                    }
+                }
+                .padding(8)
+                .allowsHitTesting(false)
             }
         }
     }
 
     @ViewBuilder
     private var header: some View {
-        HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .leading, spacing: scale.headerSpacing) {
-                if let onOpen {
-                    Button(action: onOpen) {
-                        headerPrimaryButtonLabel
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy)
-                } else {
-                    headerPrimaryContent
-                }
-                if Self.reservesHeaderStatsRow(card: card, displayMode: displayMode) {
-                    headerStatsRow
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            guard onOpen != nil, !isBusy else { return }
-                            onOpen?()
+        VStack(alignment: .leading, spacing: scale.headerSpacing) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: scale.headerSpacing) {
+                    if let onOpen {
+                        Button(action: onOpen) {
+                            headerPrimaryButtonLabel
                         }
+                        .buttonStyle(.plain)
+                        .disabled(isBusy)
+                    } else {
+                        headerPrimaryContent
+                    }
+                    if Self.reservesHeaderStatsRow(card: card, displayMode: displayMode) {
+                        headerStatsRow
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                guard onOpen != nil, !isBusy else { return }
+                                onOpen?()
+                            }
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Spacer(minLength: 0)
+                headerAction
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.bottom, scale.headerBottomSpacing)
-            Spacer(minLength: 0)
-            headerAction
+            if Self.reservesGroupNoteSlot(displayMode: displayMode) {
+                groupNoteHeaderRow
+            }
+        }
+        .padding(.bottom, scale.headerBottomSpacing)
+    }
+
+    @ViewBuilder
+    private var groupNoteHeaderRow: some View {
+        if let note = groupNoteText {
+            let condensed = note.replacingOccurrences(
+                of: #"\s*\n+\s*"#,
+                with: " · ",
+                options: .regularExpression
+            )
+            HStack(spacing: 5) {
+                Image(systemName: "note.text")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(AppTheme.textMuted(for: theme).opacity(0.75))
+                Text(condensed)
+                    .font(.system(size: max(11, scale.metaSize - 0.5), weight: .regular))
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(
+                maxWidth: .infinity,
+                minHeight: Self.groupNoteSlotHeight,
+                maxHeight: Self.groupNoteSlotHeight,
+                alignment: .leading
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard onOpen != nil, !isBusy else { return }
+                onOpen?()
+            }
+            .help(note)
+        } else {
+            Color.clear
+                .frame(
+                    maxWidth: .infinity,
+                    minHeight: Self.groupNoteSlotHeight,
+                    maxHeight: Self.groupNoteSlotHeight
+                )
+                .allowsHitTesting(false)
         }
     }
 
     @ViewBuilder
     private var headerAction: some View {
-        if showsPrimaryActionButton {
+        if configurationNeedsRetry, let onRetryConfiguration {
+            retryConfigurationButton(action: onRetryConfiguration)
+        } else if displayMode.isLocalDiscovery {
+            EmptyView()
+        } else if showsPrimaryActionButton {
             importButton
         } else {
             pinButton
         }
+    }
+
+    private func retryConfigurationButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(t("import.action.retry_prepare"), systemImage: "arrow.clockwise")
+                .font(.system(size: scale.metaSize, weight: .semibold))
+                .foregroundStyle(AppTheme.textPrimary(for: theme))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(AppTheme.documentBlock(for: theme))
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(t("import.action.retry_prepare"))
     }
 
     private var headerPrimaryContent: some View {
@@ -633,25 +871,43 @@ struct SharedGroupCard: View {
                         .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
                 }
-                if card.warningCount > 0 {
-                    HStack(spacing: 3) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10, weight: .medium))
-                        Text(countText(card.warningCount))
-                            .font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundStyle(AppTheme.statusWarning(for: theme))
-                    .fixedSize()
-                }
                 if card.errorCount > 0 {
-                    HStack(spacing: 3) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 10, weight: .medium))
-                        Text(countText(card.errorCount))
-                            .font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundStyle(AppTheme.statusError(for: theme))
-                    .fixedSize()
+                    GroupCardStatusBadge(
+                        kind: .error,
+                        count: card.errorCount,
+                        detail: statusBadgeDetail,
+                        theme: theme,
+                        accent: accent,
+                        locale: locale,
+                        usesButtonAction: onOpen == nil && onInspectStatusBadge != nil,
+                        canTapToInspect: onInspectStatusBadge != nil || onOpen != nil,
+                        onInspect: onInspectStatusBadge ?? onOpen
+                    )
+                }
+                if card.warningCount > 0 {
+                    let badgeKind: GroupCardStatusBadge.BadgeKind = (
+                        statusBadgeDetail?.kind == .security
+                            || displayMode.isLocalDiscovery
+                            || displayMode == .importSearch
+                            || displayMode == .importRecommendation
+                    ) ? .securityWarning : .diagnosticWarning
+                    GroupCardStatusBadge(
+                        kind: badgeKind,
+                        count: card.warningCount,
+                        detail: statusBadgeDetail,
+                        theme: theme,
+                        accent: accent,
+                        locale: locale,
+                        usesButtonAction: onOpen == nil && onInspectStatusBadge != nil,
+                        canTapToInspect: onInspectStatusBadge != nil || onOpen != nil,
+                        onInspect: onInspectStatusBadge ?? onOpen
+                    )
+                }
+                if let updateStatus = card.updateStatus {
+                    Text(t("group.update.status.\(updateStatus)"))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(updateStatusColor(updateStatus))
+                        .lineLimit(1)
                 }
                 if Self.showsOriginalNameIndicator(title: card.title, originalDisplayName: card.originalDisplayName) {
                     OriginalNameInfoIcon(text: originalNameHelpText ?? "", theme: theme)
@@ -664,8 +920,26 @@ struct SharedGroupCard: View {
                         .foregroundStyle(AppTheme.textMuted(for: theme))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
+                        .frame(
+                            minHeight: displayMode.isLocalDiscovery ? 30 : nil,
+                            alignment: .topLeading
+                        )
+                } else if displayMode.isLocalDiscovery {
+                    Color.clear
+                        .frame(height: 30)
                 }
             }
+        }
+    }
+
+    private func updateStatusColor(_ status: String) -> Color {
+        switch status {
+        case "changed-here", "upstream-removed", "check-failed":
+            return AppTheme.statusWarning(for: theme)
+        case "update-available", "skill-added":
+            return AppTheme.brand(for: accent, in: theme)
+        default:
+            return AppTheme.statusSuccess(for: theme)
         }
     }
 
@@ -678,12 +952,32 @@ struct SharedGroupCard: View {
     @ViewBuilder
     private var headerStatsRow: some View {
         if let headerMetaLine = card.headerMetaLine, !headerMetaLine.isEmpty {
-            Text(headerMetaLine)
-                .font(.system(size: scale.metaSize, weight: .regular))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: scale.metaSize + 4, alignment: .leading)
-                .foregroundStyle(AppTheme.textMuted(for: theme))
-                .lineLimit(1)
+            if displayMode.isLocalDiscovery, let localPath = card.groupPath ?? card.stats.localPath {
+                Button {
+                    openPath(localPath)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 10, weight: .medium))
+                        Text(headerMetaLine)
+                            .font(.system(size: max(10, scale.metaSize - 1), design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: scale.metaSize + 4, alignment: .leading)
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+                }
+                .buttonStyle(.plain)
+                .help(headerMetaHelpText ?? localPath)
+            } else {
+                Text(headerMetaLine)
+                    .font(.system(size: scale.metaSize, weight: .regular))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: scale.metaSize + 4, alignment: .leading)
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+                    .lineLimit(1)
+            }
         } else {
             HStack(spacing: 10) {
                 if let downloadCount = card.stats.downloadCount {
@@ -757,10 +1051,10 @@ struct SharedGroupCard: View {
             kind: .icon,
             theme: theme,
             accent: accent,
-            isEnabled: !isBusy,
+            isEnabled: !isBusy && !isConfigurationReadOnly,
             isActive: isActionMenuOpen
         )
-        .disabled(isBusy)
+        .disabled(isOperationBusy || isConfigurationReadOnly)
         .onPreferenceChange(GroupCardActionButtonFrameKey.self) { frame in
             actionButtonFrame = frame
         }
@@ -856,12 +1150,16 @@ struct SharedGroupCard: View {
     private var importButton: some View {
         let isDisabled = isBusy || isActionButtonDisabled
         let buttonTitle = actionButtonTitle ?? t("group_card.action.import")
+        let statusColor = actionButtonStatusColor
+        let keepsStatusColorWhenDisabled = actionButtonIcon == .checkmark
         let primaryForeground = isDisabled
+            && !keepsStatusColorWhenDisabled
             ? AppTheme.textMuted(for: theme)
-            : AppTheme.brand(for: accent, in: theme)
+            : statusColor ?? AppTheme.brand(for: accent, in: theme)
         let primaryBackground = isDisabled
+            && !keepsStatusColorWhenDisabled
             ? AppTheme.surface(for: theme)
-            : AppTheme.brand(for: accent, in: theme).opacity(theme == .dark ? 0.38 : 0.30)
+            : (statusColor ?? AppTheme.brand(for: accent, in: theme)).opacity(theme == .dark ? 0.38 : 0.30)
         let filledForeground = isDisabled
             ? AppTheme.textMuted(for: theme)
             : AppTheme.pageBackground(for: theme)
@@ -873,8 +1171,7 @@ struct SharedGroupCard: View {
             onActionButton?()
         } label: {
             if displayMode.usesPlainPrimaryActionIcon {
-                actionIcon(actionButtonIcon, size: 12)
-                    .foregroundStyle(primaryForeground)
+                importActionContent(foreground: primaryForeground)
                     .frame(width: 28, height: 28)
                     .background(primaryBackground)
                     .overlay(
@@ -884,20 +1181,39 @@ struct SharedGroupCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: scale.cornerRadius - 2))
                     .contentShape(Rectangle())
             } else {
-                HStack(spacing: 6) {
-                    actionIcon(actionButtonIcon, size: 11)
-                        .foregroundStyle(filledForeground)
+                let usesStatusBadgeStyle = keepsStatusColorWhenDisabled && isDisabled && !isBusy
+                let pillForeground: Color = usesStatusBadgeStyle
+                    ? (statusColor ?? AppTheme.statusSuccess(for: theme))
+                    : filledForeground
+                let pillBackground: Color = usesStatusBadgeStyle
+                    ? (statusColor ?? AppTheme.statusSuccess(for: theme)).opacity(theme == .dark ? 0.22 : 0.14)
+                    : filledBackground
+
+                HStack(spacing: 5) {
+                    if isBusy {
+                        importActionContent(foreground: pillForeground)
+                    } else if usesStatusBadgeStyle {
+                        actionIcon(actionButtonIcon, size: 11)
+                            .foregroundStyle(pillForeground)
+                    } else if !displayMode.isLocalDiscovery {
+                        actionIcon(actionButtonIcon, size: 11)
+                            .foregroundStyle(pillForeground)
+                    }
 
                     Text(buttonTitle)
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(filledForeground)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(pillForeground)
+                        .lineLimit(1)
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 24)
-                .background(filledBackground)
+                .frame(height: 26)
+                .background(pillBackground)
                 .overlay(
                     Capsule()
-                        .stroke(AppTheme.border(for: theme), lineWidth: isDisabled ? 1 : 0)
+                        .stroke(
+                            AppTheme.border(for: theme),
+                            lineWidth: (isDisabled && !usesStatusBadgeStyle) ? 1 : 0
+                        )
                 )
                 .clipShape(Capsule())
             }
@@ -910,6 +1226,41 @@ struct SharedGroupCard: View {
             isEnabled: !isDisabled
         )
         .help(actionButtonHelpText ?? buttonTitle)
+    }
+
+    @ViewBuilder
+    private func importActionContent(foreground: Color) -> some View {
+        if isBusy {
+            if isQueued {
+                actionIcon(.queued, size: 12)
+                    .foregroundStyle(foreground)
+            } else {
+                actionIcon(.loading, size: 12)
+                    .foregroundStyle(foreground)
+                    .rotationEffect(.degrees(isBusy ? 360 : 0))
+                    .animation(
+                        .linear(duration: 1).repeatForever(autoreverses: false),
+                        value: isBusy
+                    )
+            }
+        } else {
+            actionIcon(actionButtonIcon, size: 12)
+                .foregroundStyle(foreground)
+                .transition(.scale.combined(with: .opacity))
+        }
+    }
+
+    private var actionButtonStatusColor: Color? {
+        switch actionButtonIcon {
+        case .checkmark:
+            return AppTheme.statusSuccess(for: theme)
+        case .timeout:
+            return AppTheme.statusWarning(for: theme)
+        case .failure:
+            return AppTheme.statusError(for: theme)
+        default:
+            return nil
+        }
     }
 
     private var loadingMessage: String {
@@ -931,6 +1282,14 @@ struct SharedGroupCard: View {
             hasReadOnlyTags: !groupTagItems.isEmpty,
             hasRecommendationSummary: hasRecommendationSummary
         )
+    }
+
+    private var groupNoteText: String? {
+        guard Self.reservesGroupNoteSlot(displayMode: displayMode) else {
+            return nil
+        }
+        let trimmed = card.privateNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private var showsSummary: Bool {
@@ -1027,72 +1386,432 @@ struct SharedGroupCard: View {
         }
     }
 
-    private func cardRow(
-        title: String,
-        selection: SelectionState,
-        items: [(id: String, label: String, shortLabel: String, isEnabled: Bool, sourceTitle: String?, highlightQuery: String?)],
-        compact: Bool,
-        loading: Bool,
-        onToggleAll: @escaping () -> Void,
-        action: @escaping (String, Bool, Bool) -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: scale.rowSpacing) {
-            if displayMode.showsSectionTitles {
-                HStack(spacing: 8) {
-                    Text(sectionTitleText(baseTitle: title, compact: compact))
-                        .font(.system(size: scale.sectionLabelSize, weight: .regular))
-                        .foregroundStyle(AppTheme.textPrimary(for: theme))
-                        .textCase(.uppercase)
-                    Spacer(minLength: 8)
-                }
-                .padding(.horizontal, scale.sectionHorizontalPadding)
-                .padding(.top, scale.sectionTopPadding)
-            }
-
-            cardScroller(height: compact ? scale.targetScrollerHeight : scale.chipHeight) {
-                LazyHStack(spacing: scale.rowSpacing) {
-                    triStateSwitch(selection, loading: false, action: onToggleAll)
-                    if loading {
-                        ForEach(0..<3, id: \.self) { _ in
-                            loadingPill
-                        }
-                    } else {
-                        ForEach(items, id: \.id) { item in
-                            Button {
-                                action(item.id, !item.isEnabled, item.isEnabled)
-                            } label: {
-                                if compact {
-                                    targetToggle(
-                                        targetId: item.id,
-                                        fallbackText: item.shortLabel,
-                                        accessibilityLabel: item.label,
-                                        isOn: item.isEnabled
-                                    )
-                                } else {
-                                    skillToggle(
-                                        item.label,
-                                        sourceTitle: item.sourceTitle,
-                                        highlightQuery: item.highlightQuery,
-                                        isOn: item.isEnabled
-                                    )
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .desktopMotionChip(
-                                kind: .pill,
-                                theme: theme,
-                                accent: accent,
-                                isEnabled: !isBusy,
-                                isSelected: item.isEnabled
+    @ViewBuilder
+    private func localDiscoveryFooterSection(_ footer: LocalDiscoveryFooterConfig) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if footer.statusText != nil || footer.versionChoices.count > 1 {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let statusText = footer.statusText, !statusText.isEmpty {
+                        Text(statusText)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(
+                                footer.isConflict
+                                    ? AppTheme.statusWarning(for: theme)
+                                    : AppTheme.textMuted(for: theme)
                             )
-                            .disabled(isBusy)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if footer.versionChoices.count > 1 {
+                        Picker("", selection: Binding(
+                            get: { footer.selectedChoiceId ?? footer.versionChoices.first?.id ?? "local" },
+                            set: { onSelectLocalChoice?($0) }
+                        )) {
+                            ForEach(footer.versionChoices) { choice in
+                                Text(choice.title).tag(choice.id)
+                            }
                         }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .environment(\.colorScheme, theme == .dark ? .dark : .light)
                     }
                 }
             }
-            .opacity(isBusy ? 0.68 : 1.0)
-            .allowsHitTesting(!isBusy)
+
+            HStack(spacing: 6) {
+                if footer.isManaged {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AppTheme.statusSuccess(for: theme))
+                    Text(footer.manageTitle)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(AppTheme.statusSuccess(for: theme))
+                    Spacer(minLength: 0)
+                } else if isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(t("common.status.applying"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(AppTheme.textMuted(for: theme))
+                    Spacer(minLength: 0)
+                } else {
+                    Button {
+                        onActionButton?()
+                    } label: {
+                        Text(footer.manageTitle)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(
+                                footer.isManageDisabled
+                                    ? AppTheme.textMuted(for: theme)
+                                    : AppTheme.pageBackground(for: theme)
+                            )
+                            .padding(.horizontal, 11)
+                            .frame(height: 28)
+                            .background(
+                                footer.isManageDisabled
+                                    ? AppTheme.documentBlock(for: theme)
+                                    : AppTheme.brand(for: accent, in: theme)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(footer.isManageDisabled)
+                    .help(footer.manageHelpText ?? footer.manageTitle)
+
+                    if footer.showsLinkAction {
+                        Button {
+                            onLocalLinkAction?()
+                        } label: {
+                            Text(t("import.local.discovery.action.link"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(AppTheme.textPrimary(for: theme))
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(AppTheme.documentBlock(for: theme))
+                                .clipShape(RoundedRectangle(cornerRadius: 7))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 7)
+                                        .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .help(t("import.local.discovery.link_help"))
+                    }
+
+                    Spacer(minLength: 0)
+
+                    if footer.showsIgnoreAction {
+                        Button {
+                            onLocalIgnoreAction?()
+                        } label: {
+                            Text(t("home.external_takeover.ignore"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(AppTheme.textMuted(for: theme))
+                                .padding(.horizontal, 6)
+                                .frame(height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(t("import.local.discovery.ignore_help"))
+                    }
+                }
+            }
+            .frame(height: 28)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func cardRow(
+        section: BodySection,
+        title: String,
+        selection: SelectionState,
+        items: [RowItem],
+        compact: Bool,
+        loading: Bool,
+        isReadOnly: Bool = false,
+        onToggleAll: @escaping () -> Void,
+        action: @escaping (String, Bool, Bool) -> Void
+    ) -> some View {
+        let resolvedTitle = sectionTitleText(baseTitle: title, compact: compact)
+        let rowHeight = compact ? scale.targetScrollerHeight : scale.chipHeight
+        let canOverflow = !loading && !items.isEmpty
+
+        return GroupCardOverflowRow(
+            showsSectionTitles: displayMode.showsSectionTitles,
+            canOverflow: canOverflow,
+            rowSpacing: scale.rowSpacing,
+            height: rowHeight,
+            fadeWidth: scale.fadeWidth,
+            fill: AppTheme.groupCardFill(for: theme),
+            contentPadding: scale.cardInset,
+            isBusy: isBusy,
+            header: { isOverflowing in
+                sectionHeader(
+                    section: section,
+                    title: resolvedTitle,
+                    selection: selection,
+                    items: items,
+                    compact: compact,
+                    loading: loading,
+                    isReadOnly: isReadOnly,
+                    isOverflowing: isOverflowing,
+                    onToggleAll: onToggleAll,
+                    action: action
+                )
+            },
+            content: {
+                sectionItemRow(
+                    selection: selection,
+                    items: items,
+                    compact: compact,
+                    loading: loading,
+                    isReadOnly: isReadOnly,
+                    onToggleAll: onToggleAll,
+                    action: action
+                )
+            }
+        )
+    }
+
+    private func sectionHeader(
+        section: BodySection,
+        title: String,
+        selection: SelectionState,
+        items: [RowItem],
+        compact: Bool,
+        loading: Bool,
+        isReadOnly: Bool = false,
+        isOverflowing: Bool,
+        onToggleAll: @escaping () -> Void,
+        action: @escaping (String, Bool, Bool) -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            if isOverflowing {
+                Button {
+                    openOverflowSection = section
+                } label: {
+                    sectionHeaderLabel(title: title, isOverflowing: true)
+                }
+                .buttonStyle(.plain)
+                .popover(
+                    isPresented: overflowPopoverBinding(for: section),
+                    attachmentAnchor: .rect(.bounds),
+                    arrowEdge: .top
+                ) {
+                    overflowPopover(
+                        title: title,
+                        selection: selection,
+                        items: items,
+                        compact: compact,
+                        loading: loading,
+                        isReadOnly: isReadOnly,
+                        onToggleAll: onToggleAll,
+                        action: action
+                    )
+                }
+            } else {
+                sectionHeaderLabel(title: title, isOverflowing: false)
+            }
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, scale.sectionHorizontalPadding)
+        .padding(.top, scale.sectionTopPadding)
+    }
+
+    private func sectionHeaderLabel(title: String, isOverflowing: Bool) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.system(size: scale.sectionLabelSize, weight: .regular))
+                .foregroundStyle(AppTheme.textPrimary(for: theme))
+                .textCase(.uppercase)
+            if isOverflowing {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: max(8, scale.sectionLabelSize - 3), weight: .semibold))
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private func overflowPopoverBinding(for section: BodySection) -> Binding<Bool> {
+        Binding(
+            get: {
+                openOverflowSection == section
+            },
+            set: { isPresented in
+                if isPresented {
+                    openOverflowSection = section
+                } else if openOverflowSection == section {
+                    openOverflowSection = nil
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func sectionItemRow(
+        selection: SelectionState,
+        items: [RowItem],
+        compact: Bool,
+        loading: Bool,
+        isReadOnly: Bool = false,
+        onToggleAll: @escaping () -> Void,
+        action: @escaping (String, Bool, Bool) -> Void
+    ) -> some View {
+        if !loading && items.count > 8 {
+            LazyHStack(spacing: scale.rowSpacing) {
+                if !isReadOnly {
+                    triStateSwitch(selection, loading: false, action: onToggleAll)
+                }
+                ForEach(items, id: \.id) { item in
+                    sectionItemView(item: item, compact: compact, isReadOnly: isReadOnly, action: action)
+                }
+            }
+        } else {
+            HStack(spacing: scale.rowSpacing) {
+                if !isReadOnly {
+                    triStateSwitch(selection, loading: false, action: onToggleAll)
+                }
+                if loading {
+                    ForEach(0..<3, id: \.self) { _ in
+                        loadingPill
+                    }
+                } else {
+                    ForEach(items, id: \.id) { item in
+                        sectionItemView(item: item, compact: compact, isReadOnly: isReadOnly, action: action)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sectionItemView(
+        item: RowItem,
+        compact: Bool,
+        isReadOnly: Bool,
+        action: @escaping (String, Bool, Bool) -> Void
+    ) -> some View {
+        if isReadOnly {
+            Group {
+                if compact {
+                    targetToggle(
+                        targetId: item.id,
+                        fallbackText: item.shortLabel,
+                        accessibilityLabel: item.label,
+                        isOn: item.isEnabled
+                    )
+                } else {
+                    skillToggle(
+                        item.label,
+                        sourceTitle: item.sourceTitle,
+                        highlightQuery: item.highlightQuery,
+                        privateNote: item.privateNote,
+                        isOn: item.isEnabled
+                    )
+                }
+            }
+            .accessibilityLabel(item.label)
+            .help(item.privateNote ?? "")
+        } else {
+            sectionItemButton(item: item, compact: compact, action: action)
+        }
+    }
+
+    private func sectionItemButton(
+        item: RowItem,
+        compact: Bool,
+        action: @escaping (String, Bool, Bool) -> Void
+    ) -> some View {
+        Button {
+            action(item.id, !item.isEnabled, item.isEnabled)
+        } label: {
+            if compact {
+                targetToggle(
+                    targetId: item.id,
+                    fallbackText: item.shortLabel,
+                    accessibilityLabel: item.label,
+                    isOn: item.isEnabled
+                )
+            } else {
+                skillToggle(
+                    item.label,
+                    sourceTitle: item.sourceTitle,
+                    highlightQuery: item.highlightQuery,
+                    privateNote: item.privateNote,
+                    isOn: item.isEnabled
+                )
+            }
+        }
+        .buttonStyle(.plain)
+        .desktopMotionChip(
+            kind: .pill,
+            theme: theme,
+            accent: accent,
+            isEnabled: !isBusy,
+            isSelected: item.isEnabled
+        )
+        .disabled(isBusy)
+        .accessibilityLabel(item.label)
+        .help(item.privateNote ?? "")
+    }
+
+    private func overflowPopover(
+        title: String,
+        selection: SelectionState,
+        items: [RowItem],
+        compact: Bool,
+        loading: Bool,
+        isReadOnly: Bool = false,
+        onToggleAll: @escaping () -> Void,
+        action: @escaping (String, Bool, Bool) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: scale.sectionLabelSize, weight: .regular))
+                .foregroundStyle(AppTheme.textPrimary(for: theme))
+                .textCase(.uppercase)
+
+            ViewThatFits(in: .vertical) {
+                overflowItemGrid(
+                    selection: selection,
+                    items: items,
+                    compact: compact,
+                    loading: loading,
+                    isReadOnly: isReadOnly,
+                    onToggleAll: onToggleAll,
+                    action: action
+                )
+                .fixedSize(horizontal: false, vertical: true)
+
+                ScrollView(.vertical, showsIndicators: true) {
+                    overflowItemGrid(
+                        selection: selection,
+                        items: items,
+                        compact: compact,
+                        loading: loading,
+                        isReadOnly: isReadOnly,
+                        onToggleAll: onToggleAll,
+                        action: action
+                    )
+                    .padding(.trailing, 4)
+                }
+                .frame(height: 230)
+            }
+        }
+        .padding(12)
+        .frame(width: overflowPopoverWidth, alignment: .topLeading)
+        .frame(maxHeight: overflowPopoverMaxHeight, alignment: .topLeading)
+        .background(AppTheme.pageBackground(for: theme))
+    }
+
+    private func overflowItemGrid(
+        selection: SelectionState,
+        items: [RowItem],
+        compact: Bool,
+        loading: Bool,
+        isReadOnly: Bool = false,
+        onToggleAll: @escaping () -> Void,
+        action: @escaping (String, Bool, Bool) -> Void
+    ) -> some View {
+        WrappingHStack(horizontalSpacing: scale.rowSpacing, verticalSpacing: scale.rowSpacing) {
+            if !isReadOnly {
+                triStateSwitch(selection, loading: loading, action: onToggleAll)
+            }
+            if loading {
+                ForEach(0..<3, id: \.self) { _ in
+                    loadingPill
+                }
+            } else {
+                ForEach(items, id: \.id) { item in
+                    sectionItemView(item: item, compact: compact, isReadOnly: isReadOnly, action: action)
+                        .frame(maxWidth: overflowPopoverWidth - 32, alignment: .leading)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(isBusy ? 0.68 : 1.0)
+        .allowsHitTesting(!isBusy)
     }
 
     @ViewBuilder
@@ -1100,11 +1819,13 @@ struct SharedGroupCard: View {
         if !displayMode.supportsCollapsedSkills || !skillsCollapsed {
             VStack(alignment: .leading, spacing: scale.rowSpacing) {
                 cardRow(
+                    section: .skills,
                     title: t("group_card.section.skills"),
                     selection: card.skillSelection,
-                    items: card.skills.map { ($0.id, $0.label, $0.label, $0.isEnabled, $0.sourceTitle, $0.highlightQuery) },
+                    items: card.skills.map { ($0.id, $0.label, $0.label, $0.isEnabled, $0.sourceTitle, $0.highlightQuery, $0.privateNote) },
                     compact: false,
                     loading: card.skillsLoading,
+                    isReadOnly: displayMode.isLocalDiscovery,
                     onToggleAll: onToggleAllSkills,
                     action: { id, enabled, _ in
                         onToggleSkill(id, enabled)
@@ -1140,11 +1861,23 @@ struct SharedGroupCard: View {
         displayMode.showsLoadingStatPlaceholders && (card.skillsLoading || card.targetsLoading)
     }
 
-    private func skillToggle(_ text: String, sourceTitle: String?, highlightQuery: String?, isOn: Bool) -> some View {
-        HStack(spacing: 5) {
+    private func skillToggle(
+        _ text: String,
+        sourceTitle: String?,
+        highlightQuery: String?,
+        privateNote: String?,
+        isOn: Bool
+    ) -> some View {
+        let trimmedNote = privateNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return HStack(spacing: 5) {
             highlightedSkillText(text, highlightQuery: highlightQuery)
                 .font(.system(size: scale.chipFontSize, weight: .regular))
                 .lineLimit(1)
+            if !trimmedNote.isEmpty {
+                Image(systemName: "note.text")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(AppTheme.textMuted(for: theme).opacity(0.85))
+            }
             if let sourceTitle {
                 Text(sourceTitle)
                     .font(.system(size: max(9, scale.chipFontSize - 2), weight: .regular))
@@ -1261,10 +1994,10 @@ struct SharedGroupCard: View {
             kind: .switch,
             theme: theme,
             accent: accent,
-            isEnabled: !isSaving,
+            isEnabled: !isOperationBusy && !isConfigurationReadOnly,
             isSelected: selection == .full
         )
-        .disabled(isSaving)
+        .disabled(isOperationBusy || isConfigurationReadOnly)
     }
 
     private var loadingPill: some View {
@@ -1304,9 +2037,7 @@ struct SharedGroupCard: View {
     }
 
     private func countText(_ value: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: value)) ?? String(value)
+        Self.decimalNumberFormatter.string(from: NSNumber(value: value)) ?? String(value)
     }
 
     private func cardScroller<Content: View>(
@@ -1435,6 +2166,270 @@ struct SharedGroupCard: View {
     }
 }
 
+private struct CardOpenGestureModifier: ViewModifier {
+    let isEnabled: Bool
+    let isBusy: Bool
+    let onOpen: (() -> Void)?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.gesture(
+                TapGesture().onEnded {
+                    guard !isBusy else { return }
+                    onOpen?()
+                }
+            )
+        } else {
+            content
+        }
+    }
+}
+
+struct GroupCardStatusBadge: View {
+    enum BadgeKind: Equatable {
+        case securityWarning
+        case diagnosticWarning
+        case error
+    }
+
+    let kind: BadgeKind
+    let count: Int
+    let detail: SharedGroupCard.StatusBadgeDetail?
+    let theme: DesktopThemeMode
+    let accent: DesktopAccentColor
+    let locale: Locale
+    let usesButtonAction: Bool
+    let canTapToInspect: Bool
+    let onInspect: (() -> Void)?
+
+    @State private var isHovered = false
+    @State private var isPopoverPresented = false
+    @State private var hoverOpenTask: Task<Void, Never>?
+    @State private var hoverDismissTask: Task<Void, Never>?
+
+    private var iconName: String {
+        switch kind {
+        case .securityWarning:
+            return "shield.lefthalf.filled"
+        case .diagnosticWarning:
+            return "exclamationmark.circle.fill"
+        case .error:
+            return "xmark.circle.fill"
+        }
+    }
+
+    private var tintColor: Color {
+        switch kind {
+        case .securityWarning, .diagnosticWarning:
+            return AppTheme.statusWarning(for: theme)
+        case .error:
+            return AppTheme.statusError(for: theme)
+        }
+    }
+
+    private var backgroundOpacity: Double {
+        if isHovered {
+            return theme == .dark ? 0.24 : 0.16
+        }
+        return theme == .dark ? 0.15 : 0.09
+    }
+
+    private var borderOpacity: Double {
+        if isHovered {
+            return theme == .dark ? 0.44 : 0.34
+        }
+        return theme == .dark ? 0.28 : 0.20
+    }
+
+    private var badgeTitle: String {
+        switch kind {
+        case .securityWarning:
+            return L10n.string("group_card.badge.security.title", locale: locale, arguments: [count])
+        case .diagnosticWarning:
+            return L10n.string("group_card.badge.warning.title", locale: locale, arguments: [count])
+        case .error:
+            return L10n.string("group_card.badge.error.title", locale: locale, arguments: [count])
+        }
+    }
+
+    private var fallbackBodyText: String {
+        switch kind {
+        case .securityWarning:
+            return L10n.string("group_card.badge.security.hint", locale: locale)
+        case .diagnosticWarning:
+            return L10n.string("group_card.badge.warning.hint", locale: locale)
+        case .error:
+            return L10n.string("group_card.badge.error.hint", locale: locale)
+        }
+    }
+
+    private var pillLabel: some View {
+        HStack(spacing: 3) {
+            Image(systemName: iconName)
+                .font(.system(size: 10.5, weight: .semibold))
+            Text("\(count)")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+        }
+        .foregroundStyle(tintColor)
+        .padding(.horizontal, 6)
+        .frame(height: 19)
+        .background(tintColor.opacity(backgroundOpacity))
+        .clipShape(Capsule())
+        .overlay {
+            Capsule()
+                .stroke(tintColor.opacity(borderOpacity), lineWidth: 0.5)
+        }
+        .fixedSize()
+        .contentShape(Capsule())
+    }
+
+    var body: some View {
+        Group {
+            if usesButtonAction, let onInspect {
+                Button {
+                    cancelHoverTasks()
+                    isPopoverPresented = false
+                    onInspect()
+                } label: {
+                    pillLabel
+                }
+                .buttonStyle(.plain)
+            } else {
+                pillLabel
+            }
+        }
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+            hoverOpenTask?.cancel()
+            hoverOpenTask = nil
+            hoverDismissTask?.cancel()
+            hoverDismissTask = nil
+
+            if hovering {
+                hoverOpenTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled else { return }
+                    isPopoverPresented = true
+                    hoverOpenTask = nil
+                }
+            } else {
+                hoverDismissTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(180))
+                    guard !Task.isCancelled else { return }
+                    isPopoverPresented = false
+                    hoverDismissTask = nil
+                }
+            }
+        }
+        .popover(
+            isPresented: $isPopoverPresented,
+            attachmentAnchor: .point(.top),
+            arrowEdge: .bottom
+        ) {
+            popoverBody
+                .onHover { insidePopover in
+                    hoverDismissTask?.cancel()
+                    hoverDismissTask = nil
+                    if !insidePopover && !isHovered {
+                        hoverDismissTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(140))
+                            guard !Task.isCancelled else { return }
+                            isPopoverPresented = false
+                            hoverDismissTask = nil
+                        }
+                    }
+                }
+        }
+        .accessibilityLabel(badgeTitle)
+        .zIndex(isPopoverPresented ? 25 : 0)
+        .onDisappear {
+            cancelHoverTasks()
+        }
+    }
+
+    private var popoverBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: iconName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tintColor)
+                Text(badgeTitle)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(AppTheme.textPrimary(for: theme))
+                Spacer(minLength: 0)
+            }
+
+            if let findings = detail?.findings, !findings.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(findings.prefix(3)) { finding in
+                        HStack(spacing: 6) {
+                            Text(finding.kindLabel)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(tintColor)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(tintColor.opacity(theme == .dark ? 0.16 : 0.10))
+                                .clipShape(Capsule())
+                                .fixedSize()
+                            Text(finding.location)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(AppTheme.textMuted(for: theme))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    if count > findings.prefix(3).count {
+                        Text(L10n.string("security.scan.more_findings", locale: locale, arguments: [count - findings.prefix(3).count]))
+                            .font(.system(size: 10, weight: .regular))
+                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                    }
+                }
+            } else {
+                Text(fallbackBodyText)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if canTapToInspect, let onInspect {
+                Button {
+                    cancelHoverTasks()
+                    isPopoverPresented = false
+                    onInspect()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(L10n.string("group_card.badge.inspect_action", locale: locale))
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(AppTheme.brand(for: accent, in: theme))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(10)
+        .frame(width: 248, alignment: .leading)
+        .background(AppTheme.surface(for: theme))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+        }
+        .shadow(color: AppTheme.controlShadow(for: theme), radius: 6, x: 0, y: 3)
+    }
+
+    private func cancelHoverTasks() {
+        hoverOpenTask?.cancel()
+        hoverOpenTask = nil
+        hoverDismissTask?.cancel()
+        hoverDismissTask = nil
+    }
+}
+
 struct OriginalNameInfoIcon: View {
     let text: String
     let theme: DesktopThemeMode
@@ -1546,6 +2541,12 @@ extension SharedGroupCard {
 
     static func showsInlineHeaderStats(displayMode: GroupCardDisplayMode) -> Bool {
         false
+    }
+
+    static let groupNoteSlotHeight: CGFloat = 18
+
+    static func reservesGroupNoteSlot(displayMode: GroupCardDisplayMode) -> Bool {
+        displayMode == .homeComfortable || displayMode == .homeCompact
     }
 
     static func reservesHeaderStatsRow(
@@ -1685,12 +2686,19 @@ struct SharedHorizontalFadeScroll<Content: View>: View {
     let fadeWidth: CGFloat
     let fill: Color
     let contentPadding: CGFloat
+    var onOverflowChanged: ((Bool) -> Void)? = nil
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             content()
                 .padding(.horizontal, contentPadding)
+        }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.containerSize.width > 0
+                && geometry.contentSize.width > geometry.containerSize.width + 0.5
+        } action: { _, isOverflowing in
+            onOverflowChanged?(isOverflowing)
         }
         .overlay(alignment: .leading) {
             LinearGradient(
@@ -1720,5 +2728,108 @@ struct SharedHorizontalFadeScroll<Content: View>: View {
         }
         .frame(height: height)
         .clipped()
+    }
+}
+
+private struct GroupCardOverflowRow<Header: View, RowContent: View>: View {
+    let showsSectionTitles: Bool
+    let canOverflow: Bool
+    let rowSpacing: CGFloat
+    let height: CGFloat
+    let fadeWidth: CGFloat
+    let fill: Color
+    let contentPadding: CGFloat
+    let isBusy: Bool
+    @ViewBuilder let header: (Bool) -> Header
+    @ViewBuilder let content: () -> RowContent
+
+    @State private var measuredOverflow = false
+
+    private var isOverflowing: Bool {
+        canOverflow && measuredOverflow
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: rowSpacing) {
+            if showsSectionTitles || isOverflowing {
+                header(isOverflowing)
+            }
+
+            SharedHorizontalFadeScroll(
+                height: height,
+                fadeWidth: fadeWidth,
+                fill: fill,
+                contentPadding: contentPadding,
+                onOverflowChanged: { overflowing in
+                    if measuredOverflow != overflowing {
+                        measuredOverflow = overflowing
+                    }
+                },
+                content: content
+            )
+            .opacity(isBusy ? 0.68 : 1.0)
+            .allowsHitTesting(!isBusy)
+        }
+    }
+}
+
+private struct ConditionalBlurModifier: ViewModifier {
+    let isBlurred: Bool
+    let radius: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isBlurred {
+            content.blur(radius: radius)
+        } else {
+            content
+        }
+    }
+}
+
+private struct GroupTagEditorNotificationObserver: View {
+    let sourceId: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        Color.clear
+            .onReceive(NotificationCenter.default.publisher(for: .groupTagEditorRequested)) { notification in
+                guard let activeSourceId = notification.userInfo?["sourceId"] as? String,
+                      activeSourceId != sourceId else {
+                    return
+                }
+                onDismiss()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .groupTagEditorDismissRequested)) { _ in
+                onDismiss()
+            }
+    }
+}
+
+extension SharedGroupCard: Equatable {
+    nonisolated static func == (lhs: SharedGroupCard, rhs: SharedGroupCard) -> Bool {
+        lhs.card == rhs.card
+            && lhs.theme == rhs.theme
+            && lhs.accent == rhs.accent
+            && lhs.displayMode == rhs.displayMode
+            && lhs.clickPolicy == rhs.clickPolicy
+            && lhs.skillsCollapsed == rhs.skillsCollapsed
+            && lhs.isUpdating == rhs.isUpdating
+            && lhs.isQueued == rhs.isQueued
+            && lhs.canDelete == rhs.canDelete
+            && lhs.actionButtonTitle == rhs.actionButtonTitle
+            && lhs.actionButtonHelpText == rhs.actionButtonHelpText
+            && lhs.actionButtonIcon == rhs.actionButtonIcon
+            && lhs.isActionButtonDisabled == rhs.isActionButtonDisabled
+            && lhs.groupTagItems == rhs.groupTagItems
+            && lhs.groupTagSuggestions == rhs.groupTagSuggestions
+            && lhs.canCreateGroupTag == rhs.canCreateGroupTag
+            && lhs.canDeleteGroupTags == rhs.canDeleteGroupTags
+            && lhs.recommendationBadgeItems == rhs.recommendationBadgeItems
+            && lhs.recommendationDescription == rhs.recommendationDescription
+            && lhs.headerMetaHelpText == rhs.headerMetaHelpText
+            && lhs.localDiscoveryFooter == rhs.localDiscoveryFooter
+            && lhs.statusBadgeDetail == rhs.statusBadgeDetail
+            && lhs.handlerPresenceMask == rhs.handlerPresenceMask
     }
 }

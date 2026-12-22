@@ -37,6 +37,31 @@ describe.sequential("SourceCheckoutService", () => {
       });
   });
 
+  test.each([
+    "git@gitlab.com:g/sub/repo.git",
+    "git@gitlab.example:g/sub/child/repo.git",
+    "git@forge.example:org/project.git",
+    "git@forge.example:org/team/project.git",
+    "user@code.example:dept/project.git",
+    "code.example:dept/area/project.git",
+    "ssh://git@forge.example:2222/org/project.git",
+    "https://gitlab.example:9443/g/sub/repo.git",
+  ])("keeps Git transport and full path for %s", async locator => {
+    const service = new SourceCheckoutService({ sourceRoot: sandbox.stateRoot });
+    const resolved = await service.resolveSource(locator, {});
+    expect(resolved).toMatchObject({ kind: "git", locator, gitLocator: locator });
+    expect(resolved.requestedPath).toBeUndefined();
+    expect((await service.resolveSource(locator, { path: "skills/one" })).requestedPath).toBe("skills/one");
+  });
+
+  test("retains GitHub repository and Skill shorthand", async () => {
+    const service = new SourceCheckoutService({ sourceRoot: sandbox.stateRoot });
+    const gitLocator = "https://github.com/owner-name/repo.git";
+    expect(await service.resolveSource("owner-name/repo", {})).toMatchObject({ gitLocator });
+    expect(await service.resolveSource("owner-name/repo/skills/x", {}))
+      .toMatchObject({ gitLocator, requestedPath: "skills/x" });
+  });
+
   test("reads remote HEAD commit for git locators", async () => {
     vi.spyOn(gitUtils, "isGitAvailable").mockResolvedValue(true);
     const git = vi.spyOn(gitUtils, "git").mockImplementation(async (args) => {

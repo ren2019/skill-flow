@@ -54,6 +54,16 @@ final class HomeScreenContainer {
         observeMainViewModelState()
     }
 
+    func showImportPage() async {
+        state.view.currentRoute = .importPage
+        let query = ImportLocatorParser.normalize(mainViewModel.searchQuery)
+        guard !query.isEmpty else {
+            await importContainer.clearSearch()
+            return
+        }
+        await importContainer.submitDirectLocator(query)
+    }
+
     func visibleGroupCards(locale: Locale) -> [GroupCardModel] {
         return mainViewModel.filteredHomeGroupCards(locale: locale).filter { card in
             groupTagController.matchesHomeFilter(
@@ -154,12 +164,26 @@ final class HomeScreenContainer {
         groupTagController.setSelectedHomeFilterKey(key)
     }
 
-    func moveHomeTag(sourceTagID: String, targetTagID: String, placement: HomeTagMovePlacement) {
+    func moveHomeTag(
+        sourceTagID: String,
+        targetTagID: String,
+        placement: HomeTagMovePlacement,
+        visibleTagIDs: [String]? = nil
+    ) {
         groupTagController.moveHomeTag(
             sourceTagID: sourceTagID,
             targetTagID: targetTagID,
-            placement: placement
+            placement: placement,
+            visibleTagIDs: visibleTagIDs
         )
+    }
+
+    func hasCustomHomeTagOrder() -> Bool {
+        groupTagController.hasCustomHomeTagOrder()
+    }
+
+    func resetHomeTagOrder() {
+        groupTagController.resetHomeTagOrder()
     }
 
     func homeAgentFilterOptions() -> [HomeAgentFilterOption] {
@@ -176,6 +200,20 @@ final class HomeScreenContainer {
 
     func setSelectedHomeAgentFilter(_ targetId: String?) {
         mainViewModel.setSelectedHomeAgentFilter(targetId)
+    }
+
+    func moveHomeAgent(
+        sourceId: String,
+        targetId: String,
+        placement: HomeTagMovePlacement,
+        visibleTargetIds: [String]
+    ) {
+        settingsViewModel.moveVisibleAgent(
+            sourceId: sourceId,
+            targetId: targetId,
+            placement: placement,
+            visibleTargetIds: visibleTargetIds
+        )
     }
 
     func homeStatusFilterOptions() -> [HomeSidebarFilterOption] {
@@ -222,12 +260,48 @@ final class HomeScreenContainer {
         }
     }
 
+    struct ProjectScopePartitions: Equatable {
+        let available: [RecentProjectScopeItem]
+        let unavailable: [RecentProjectScopeItem]
+    }
+
+    static let unavailableProjectsSectionId = "unavailableProjects"
+
     func recentProjectScopes() -> [RecentProjectScopeItem] {
         mainViewModel.recentProjectScopes
     }
 
+    func partitionedRecentProjectScopes() -> ProjectScopePartitions {
+        Self.partitionProjectScopes(mainViewModel.recentProjectScopes)
+    }
+
+    static func partitionProjectScopes(_ projects: [RecentProjectScopeItem]) -> ProjectScopePartitions {
+        var available: [RecentProjectScopeItem] = []
+        var unavailable: [RecentProjectScopeItem] = []
+        for item in projects {
+            if item.isAvailable {
+                available.append(item)
+            } else {
+                unavailable.append(item)
+            }
+        }
+        return ProjectScopePartitions(available: available, unavailable: unavailable)
+    }
+
+    func isUnavailableProjectsExpanded() -> Bool {
+        isHomeSidebarSectionExpanded(Self.unavailableProjectsSectionId)
+    }
+
+    func toggleUnavailableProjectsExpanded() {
+        toggleHomeSidebarSection(Self.unavailableProjectsSectionId)
+    }
+
     func selectProjectScope(_ scope: ProjectScopeSelection) async {
         await mainViewModel.selectProjectScope(scope)
+    }
+
+    func enabledGroupCount(forProjectId projectId: String) -> Int {
+        mainViewModel.enabledGroupCount(forProjectId: projectId)
     }
 
     func refreshProjectScopes() async {
@@ -236,7 +310,7 @@ final class HomeScreenContainer {
 
     func handleHomeSearchSubmit(_ query: String) async -> Bool {
         let locator = ImportLocatorParser.normalize(query)
-        guard ImportLocatorParser.isSupported(locator) else {
+        guard !locator.isEmpty else {
             return false
         }
 
@@ -267,6 +341,12 @@ final class HomeScreenContainer {
             mainViewModel.presentToast(message: message)
         }
         return result
+    }
+
+    func addCustomTag(_ title: String, toSourceIds sourceIds: [String], locale: Locale) {
+        for sourceId in sourceIds {
+            _ = addCustomTag(title, accent: nil, toSourceId: sourceId, locale: locale)
+        }
     }
 
     func removeCustomTag(_ tagID: String, fromSourceId sourceId: String, locale: Locale) {
@@ -323,13 +403,28 @@ final class HomeScreenContainer {
         return snapshot.tagRankByID[firstTag.id] ?? Int.max - 1
     }
 
+    private static var homeNameSortKeyCache: [String: String] = [:]
+
     private static func homeNameSortKey(_ title: String) -> String {
+        if let cached = homeNameSortKeyCache[title] {
+            return cached
+        }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let latin = trimmed.applyingTransform(.mandarinToLatin, reverse: false) ?? trimmed
-        let stripped = latin.applyingTransform(.stripCombiningMarks, reverse: false) ?? latin
-        return stripped.folding(
-            options: [.caseInsensitive, .diacriticInsensitive],
-            locale: Locale(identifier: "en_US_POSIX")
-        )
+        let key: String
+        if trimmed.utf8.allSatisfy({ $0 < 0x80 }) {
+            key = trimmed.lowercased()
+        } else {
+            let latin = trimmed.applyingTransform(.mandarinToLatin, reverse: false) ?? trimmed
+            let stripped = latin.applyingTransform(.stripCombiningMarks, reverse: false) ?? latin
+            key = stripped.folding(
+                options: [.caseInsensitive, .diacriticInsensitive],
+                locale: Locale(identifier: "en_US_POSIX")
+            )
+        }
+        if homeNameSortKeyCache.count >= 2048 {
+            homeNameSortKeyCache.removeAll(keepingCapacity: true)
+        }
+        homeNameSortKeyCache[title] = key
+        return key
     }
 }

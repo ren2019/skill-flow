@@ -76,8 +76,8 @@ final class ImportLogic {
         seedRecommendedImportGroupsIfNeeded()
     }
 
-    func loadLocalImportGroups(path: String?) async {
-        if path == nil {
+    func loadLocalImportGroups(path: String?, force: Bool = false) async {
+        if path == nil, !force {
             switch localImportScanPhase {
             case .loading, .ready:
                 return
@@ -88,7 +88,7 @@ final class ImportLogic {
 
         localImportScanPhase = .loading
         do {
-            let response = try await queryFacade.scanLocalImportGroups(path: path)
+            let response = try await queryFacade.scanLocalImportGroups(path: path, includeSecurityScan: true)
             let payload = response.data?.value as? [String: Any] ?? [:]
             let groups = parseLocalScanGroupsPayload(payload: payload)
 
@@ -210,7 +210,8 @@ final class ImportLogic {
         locator: String,
         selectedSkills: [ImportSkillSelection],
         skillSelectionMode: ImportSkillSelectionMode = .selected,
-        enabledTargets: [String]
+        enabledTargets: [String],
+        acknowledgeSecurityWarnings: Bool = false
     ) async {
         var finalSelectedSkills = selectedSkills
         var finalEnabledTargets = enabledTargets
@@ -232,7 +233,9 @@ final class ImportLogic {
                     delegate?.showToast(style: .neutral, text: localizedText("import.action.preparing"))
                     return
                 }
-                if item?.preparationStatus == "failed" || item?.preparationStatus == "stale" {
+                if item?.preparationStatus == "failed"
+                    || item?.preparationStatus == "stale"
+                    || item?.preparationStatus == "timeout" {
                     await prepareImportGroup(groupId: groupId, locator: locator)
                     item = importGroupItem(id: groupId)
                     if item?.preparationStatus != "ready" {
@@ -249,19 +252,24 @@ final class ImportLogic {
                     preparationId: preparationId,
                     selectedSkills: finalSelectedSkills,
                     enabledTargets: finalEnabledTargets,
-                    skillSelectionMode: skillSelectionMode
+                    skillSelectionMode: skillSelectionMode,
+                    scope: delegate?.importScope ?? .global,
+                    acknowledgeSecurityWarnings: acknowledgeSecurityWarnings
                 )
             } else {
                 response = try await commandFacade.importSource(
                     locator: locator,
                     selectedSkills: finalSelectedSkills,
                     enabledTargets: finalEnabledTargets,
-                    skillSelectionMode: skillSelectionMode
+                    skillSelectionMode: skillSelectionMode,
+                    scope: delegate?.importScope ?? .global,
+                    acknowledgeSecurityWarnings: acknowledgeSecurityWarnings
                 )
             }
             guard var payload = response.data?.value as? [String: Any],
                   var status = payload["status"] as? String
             else {
+                setImportFailure(groupId: groupId, status: "failed")
                 delegate?.showToast(style: .error, text: importFailureToastText(reasonCode: "IMPORT_APPLY_FAILED"))
                 return
             }
@@ -278,11 +286,14 @@ final class ImportLogic {
                             preparationId: preparationId,
                             selectedSkills: finalSelectedSkills,
                             enabledTargets: finalEnabledTargets,
-                            skillSelectionMode: skillSelectionMode
+                            skillSelectionMode: skillSelectionMode,
+                            scope: delegate?.importScope ?? .global,
+                            acknowledgeSecurityWarnings: acknowledgeSecurityWarnings
                         )
                         guard let retryPayload = retryResponse.data?.value as? [String: Any],
                               let retryStatus = retryPayload["status"] as? String
                         else {
+                            setImportFailure(groupId: groupId, status: "failed")
                             delegate?.showToast(style: .error, text: importFailureToastText(reasonCode: "IMPORT_APPLY_FAILED"))
                             return
                         }
@@ -292,6 +303,7 @@ final class ImportLogic {
                     }
                 }
                 if status != "ready" {
+                    setImportFailure(groupId: groupId, status: "failed")
                     let diagnostics = parseBridgeDiagnostics(payload["diagnostics"])
                     delegate?.showToast(
                         style: .error,
@@ -336,6 +348,13 @@ final class ImportLogic {
                 delegate?.showToast(style: .success, text: localizedText("toast.import.success"))
             }
         } catch {
+            let failureStatus: String
+            if case .timeout = error as? BridgeClientError {
+                failureStatus = "timeout"
+            } else {
+                failureStatus = "failed"
+            }
+            setImportFailure(groupId: groupId, status: failureStatus)
             if case .commandFailed(_, let response) = error as? BridgeClientError,
                let response {
                 let issue = response.errors.first
@@ -384,16 +403,23 @@ final class ImportLogic {
                 preparationId: (payload["preparationId"] as? String)?.nonEmpty,
                 preparationStatus: (payload["status"] as? String)?.nonEmpty ?? "failed",
                 preparedAt: (payload["preparedAt"] as? String)?.nonEmpty,
-                expiresAt: (payload["expiresAt"] as? String)?.nonEmpty
+                expiresAt: (payload["expiresAt"] as? String)?.nonEmpty,
+                securityScan: BridgePayloadDecoder.securityScanSummary(from: payload["securityScan"])
             )
         } catch {
             guard importPreparationTokensByGroupId[groupId] == activeToken else {
                 return
             }
+            let failureStatus: String
+            if case .timeout = error as? BridgeClientError {
+                failureStatus = "timeout"
+            } else {
+                failureStatus = "failed"
+            }
             setImportPreparation(
                 groupId: groupId,
                 preparationId: importGroupItem(id: groupId)?.preparationId,
-                preparationStatus: "failed",
+                preparationStatus: failureStatus,
                 preparedAt: importGroupItem(id: groupId)?.preparedAt,
                 expiresAt: importGroupItem(id: groupId)?.expiresAt
             )
@@ -550,6 +576,7 @@ final class ImportLogic {
             canonicalRepo: item.canonicalRepo,
             preparationId: item.preparationId,
             preparationStatus: item.preparationStatus,
+            securityScan: item.securityScan,
             preparedAt: item.preparedAt,
             expiresAt: item.expiresAt,
             isInstalledLocally: isInstalledLocally,
@@ -885,6 +912,7 @@ final class ImportLogic {
                 canonicalRepo: item.canonicalRepo,
                 preparationId: (payload["preparationId"] as? String)?.nonEmpty ?? item.preparationId,
                 preparationStatus: (payload["preparationStatus"] as? String)?.nonEmpty ?? item.preparationStatus,
+                securityScan: item.securityScan,
                 preparedAt: (payload["preparedAt"] as? String)?.nonEmpty ?? item.preparedAt,
                 expiresAt: (payload["expiresAt"] as? String)?.nonEmpty ?? item.expiresAt,
                 isInstalledLocally: item.isInstalledLocally,
@@ -959,6 +987,7 @@ final class ImportLogic {
                 canonicalRepo: item.canonicalRepo,
                 preparationId: item.preparationId,
                 preparationStatus: item.preparationStatus,
+                securityScan: item.securityScan,
                 preparedAt: item.preparedAt,
                 expiresAt: item.expiresAt,
                 isInstalledLocally: item.isInstalledLocally,
@@ -985,7 +1014,8 @@ final class ImportLogic {
         preparationId: String?,
         preparationStatus: String?,
         preparedAt: String?,
-        expiresAt: String?
+        expiresAt: String?,
+        securityScan: SecurityScanSummaryViewData? = nil
     ) {
         mutateImportGroup(groupId) { item in
             ImportGroupItem(
@@ -995,6 +1025,7 @@ final class ImportLogic {
                 canonicalRepo: item.canonicalRepo,
                 preparationId: preparationId,
                 preparationStatus: preparationStatus,
+                securityScan: securityScan ?? item.securityScan,
                 preparedAt: preparedAt,
                 expiresAt: expiresAt,
                 isInstalledLocally: item.isInstalledLocally,
@@ -1014,6 +1045,18 @@ final class ImportLogic {
                 targets: item.targets
             )
         }
+    }
+
+    private func setImportFailure(groupId: String, status: String) {
+        let item = importGroupItem(id: groupId)
+        setImportPreparation(
+            groupId: groupId,
+            preparationId: item?.preparationId,
+            preparationStatus: status,
+            preparedAt: item?.preparedAt,
+            expiresAt: item?.expiresAt,
+            securityScan: item?.securityScan
+        )
     }
 
     private func importGroupItem(id groupId: String) -> ImportGroupItem? {
@@ -1083,7 +1126,13 @@ final class ImportLogic {
     }
 
     private func parseBridgeDiagnostics(_ value: Any?) -> [BridgeDiagnostic] {
-        guard let payloads = value as? [[String: Any]] else {
+        let rawPayloads: Any?
+        if let object = value as? [String: Any] {
+            rawPayloads = object["diagnostics"]
+        } else {
+            rawPayloads = value
+        }
+        guard let payloads = rawPayloads as? [[String: Any]] else {
             return []
         }
         return payloads.compactMap(BridgeDiagnostic.init(payload:))
@@ -1133,7 +1182,7 @@ final class ImportLogic {
         importPreviewTokenSeed &+= 1
         let token = importPreviewTokenSeed
         let task = Task { [queryFacade] in
-            try await queryFacade.previewImportSource(locator: locator)
+            try await queryFacade.previewImportSource(locator: locator, includeSecurityScan: true)
         }
         importPreviewTasksByGroupId[groupId] = task
         importPreviewTokensByGroupId[groupId] = token
@@ -1168,6 +1217,7 @@ final class ImportLogic {
 @MainActor
 protocol ImportLogicDelegate: AnyObject {
     var currentRoute: DesktopRoute { get }
+    var importScope: ProjectScopeSelection { get }
     func showToast(style: ToastStyle, text: PresentationText)
     func synchronizeAfterMutation(_ response: BridgeResponse, inspectSourceId: String?) async
     func applyWarningsFromApplyResponse(_ warnings: [BridgeIssue])

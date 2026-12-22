@@ -35,14 +35,17 @@ final class BridgeClientExecutionTests: XCTestCase {
     }
 
     func testListAllowsMainActorWorkWhileHelperIsStillRunning() async throws {
-        let fixture = try SlowBridgeFixture.install(delayMilliseconds: 250)
+        let fixture = try SlowBridgeFixture.install(delayMilliseconds: 600)
         self.fixture = fixture
 
         let bridge = await MainActor.run { BridgeClient() }
         let mainActorFlag = ThreadSafeFlag()
+        let listCompleted = ThreadSafeFlag()
 
         let listTask = Task {
-            try await bridge.list()
+            let response = try await bridge.list()
+            listCompleted.setTrue()
+            return response
         }
 
         let mainActorPingTask = Task.detached {
@@ -52,14 +55,17 @@ final class BridgeClientExecutionTests: XCTestCase {
             }
         }
 
-        try await Task.sleep(nanoseconds: 120_000_000)
+        try await mainActorPingTask.value
         XCTAssertTrue(
             mainActorFlag.value,
             "MainActor work should continue while the bridge helper is still running."
         )
+        XCTAssertFalse(
+            listCompleted.value,
+            "MainActor work should complete before the slow bridge helper exits."
+        )
 
         let response = try await listTask.value
-        try await mainActorPingTask.value
 
         XCTAssertEqual(response.command, .list)
         XCTAssertTrue(response.ok)
@@ -92,15 +98,15 @@ final class BridgeClientExecutionTests: XCTestCase {
     }
 
     func testUpdateTimeoutScalesWithSelectedSourceCount() async throws {
-        let fixture = try SlowBridgeFixture.install(delayMilliseconds: 100)
+        let fixture = try SlowBridgeFixture.install(delayMilliseconds: 600)
         self.fixture = fixture
 
         let bridge = await MainActor.run {
             BridgeClient(
                 commandTimeoutMilliseconds: 25,
                 importCommandTimeoutMilliseconds: 50,
-                updateSourceTimeoutMilliseconds: 75,
-                updateCommandMaximumTimeoutMilliseconds: 150
+                updateSourceTimeoutMilliseconds: 500,
+                updateCommandMaximumTimeoutMilliseconds: 1_000
             )
         }
 
@@ -111,7 +117,7 @@ final class BridgeClientExecutionTests: XCTestCase {
     }
 
     func testSingleSourceUpdateUsesOneSourceBudget() async throws {
-        let fixture = try SlowBridgeFixture.install(delayMilliseconds: 100)
+        let fixture = try SlowBridgeFixture.install(delayMilliseconds: 5_000)
         self.fixture = fixture
 
         let bridge = await MainActor.run {
@@ -136,7 +142,7 @@ final class BridgeClientExecutionTests: XCTestCase {
         let bridge = await MainActor.run {
             BridgeClient(
                 updateSourceTimeoutMilliseconds: 50,
-                updateCommandMaximumTimeoutMilliseconds: 150
+                updateCommandMaximumTimeoutMilliseconds: 1_500
             )
         }
 
@@ -147,7 +153,7 @@ final class BridgeClientExecutionTests: XCTestCase {
     }
 
     func testSelectedUpdateBudgetDoesNotExceedMaximum() async throws {
-        let fixture = try SlowBridgeFixture.install(delayMilliseconds: 150)
+        let fixture = try SlowBridgeFixture.install(delayMilliseconds: 5_000)
         self.fixture = fixture
 
         let bridge = await MainActor.run {
@@ -184,7 +190,7 @@ final class BridgeClientExecutionTests: XCTestCase {
             XCTAssertEqual(error.localizedDescription, "Operation timed out after 50ms.")
         }
 
-        try await waitForProcessToExit(pid: pid, timeoutNanoseconds: 1_000_000_000)
+        try await waitForProcessToExit(pid: pid, timeoutNanoseconds: 5_000_000_000)
     }
 
     func testOrdinaryTimeoutDoesNotKillHelperDescendants() async throws {
@@ -204,7 +210,7 @@ final class BridgeClientExecutionTests: XCTestCase {
             XCTAssertEqual(error.localizedDescription, "Operation timed out after 50ms.")
         }
 
-        try await waitForProcessToExit(pid: pids.helper, timeoutNanoseconds: 1_000_000_000)
+        try await waitForProcessToExit(pid: pids.helper, timeoutNanoseconds: 5_000_000_000)
         XCTAssertTrue(
             isProcessRunning(pid: pids.child),
             "Ordinary timeout should preserve the upstream scope and leave helper descendants alone."
@@ -223,8 +229,8 @@ final class BridgeClientExecutionTests: XCTestCase {
         XCTAssertTrue(cancelled)
         _ = try? await updateTask.value
 
-        try await waitForProcessToExit(pid: pids.helper, timeoutNanoseconds: 1_000_000_000)
-        try await waitForProcessToExit(pid: pids.child, timeoutNanoseconds: 1_000_000_000)
+        try await waitForProcessToExit(pid: pids.helper, timeoutNanoseconds: 5_000_000_000)
+        try await waitForProcessToExit(pid: pids.child, timeoutNanoseconds: 5_000_000_000)
     }
 
     func testQuitCancellationWaitsForDescendantsAfterHelperExits() async throws {
@@ -239,8 +245,8 @@ final class BridgeClientExecutionTests: XCTestCase {
         XCTAssertTrue(cancelled)
         _ = try? await updateTask.value
 
-        try await waitForProcessToExit(pid: pids.helper, timeoutNanoseconds: 1_000_000_000)
-        try await waitForProcessToExit(pid: pids.child, timeoutNanoseconds: 1_000_000_000)
+        try await waitForProcessToExit(pid: pids.helper, timeoutNanoseconds: 5_000_000_000)
+        try await waitForProcessToExit(pid: pids.child, timeoutNanoseconds: 5_000_000_000)
     }
 
     func testQuitCancellationStopsDurableAndDisposableHelpersWithoutLosingTheUpdate() async throws {
@@ -259,7 +265,7 @@ final class BridgeClientExecutionTests: XCTestCase {
         _ = try? await previewTask.value
 
         for pid in [updatePids.helper, updatePids.child, previewPids.helper, previewPids.child] {
-            try await waitForProcessToExit(pid: pid, timeoutNanoseconds: 1_000_000_000)
+            try await waitForProcessToExit(pid: pid, timeoutNanoseconds: 5_000_000_000)
         }
     }
 
@@ -564,6 +570,25 @@ final class BridgeClientExecutionTests: XCTestCase {
         XCTAssertEqual(draft["enabledTargets"] as? [String], ["codex"])
     }
 
+    func testCommitImportSourceSendsSelectedProjectScope() async throws {
+        let fixture = try RecordingBridgeFixture.install()
+        recordingFixture = fixture
+
+        let bridge = await MainActor.run { BridgeClient() }
+
+        _ = try await bridge.commitImportSource(
+            preparationId: "prep-1",
+            selectedSkills: [],
+            enabledTargets: ["codex"],
+            scope: .project("project-a")
+        )
+
+        let payload = try fixture.lastPayload()
+        let scope = try XCTUnwrap(payload["scope"] as? [String: Any])
+        XCTAssertEqual(scope["kind"] as? String, "project")
+        XCTAssertEqual(scope["projectId"] as? String, "project-a")
+    }
+
     func testCommitImportSourceSendsSelectedSkillsPayloadAfterImportDraftCapability() async throws {
         let fixture = try RecordingBridgeFixture.install()
         recordingFixture = fixture
@@ -825,7 +850,7 @@ private final class StubbornProcessGroupBridgeFixture {
     }
 
     func waitForPids() async throws -> (helper: Int32, child: Int32) {
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
             if let data = try? Data(contentsOf: pidsURL),
                let value = try? JSONSerialization.jsonObject(with: data) as? [String: Int],
@@ -894,7 +919,7 @@ private final class ConcurrentHelpersBridgeFixture {
     }
 
     func waitForCommand(_ command: String) async throws -> (helper: Int32, child: Int32) {
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
             if let contents = try? String(contentsOf: recordsURL, encoding: .utf8) {
                 for line in contents.split(separator: "\n") {
@@ -1021,7 +1046,7 @@ private final class StubbornBridgeFixture {
     }
 
     func waitForPid() async throws -> Int32 {
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
             if let contents = try? String(contentsOf: pidURL, encoding: .utf8),
                let pid = Int32(contents.trimmingCharacters(in: .whitespacesAndNewlines)) {

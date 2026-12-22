@@ -48,13 +48,41 @@ enum PageViewState {
 enum SavePhase: String, Equatable {
     case idle
     case saving
+    case pending
     case saved
     case failed
+    case conflicted
+    case readOnly
 }
 
 struct SaveState: Equatable {
     var phase: SavePhase
     var detail: String?
+
+    init(phase: SavePhase, detail: String?) {
+        self.phase = phase
+        self.detail = detail
+    }
+
+    init(groupConfigurationPhase: GroupConfiguration.Phase, detail: String?) {
+        switch groupConfigurationPhase {
+        case .idle:
+            phase = .idle
+        case .saving:
+            phase = .saving
+        case .pending:
+            phase = .pending
+        case .saved:
+            phase = .saved
+        case .failed:
+            phase = .failed
+        case .conflicted:
+            phase = .conflicted
+        case .readOnly:
+            phase = .readOnly
+        }
+        self.detail = detail
+    }
 }
 
 enum ToastStyle {
@@ -267,8 +295,12 @@ struct UsageSnapshotViewData: Equatable {
                 counts[item.id] = (label: current?.label ?? item.skillLabel, count: (current?.count ?? 0) + item.observedUses)
             }
         }
-        let ranked = counts.map { (id: $0.key, label: $0.value.label, count: $0.value.count) }
-            .sorted { $0.count > $1.count || ($0.count == $1.count && $0.label < $1.label) }
+        var ranked: [(id: String, label: String, count: Int)] = counts.map { entry in
+            (id: entry.key, label: entry.value.label, count: entry.value.count)
+        }
+        ranked.sort { left, right in
+            left.count > right.count || (left.count == right.count && left.label < right.label)
+        }
         let topIds = Set(topSkills.map(\.id))
         let topRows = topSkills.compactMap { skill in
             counts[skill.id].map { (id: skill.id, label: skill.skillLabel, count: $0.count) }
@@ -469,13 +501,14 @@ struct SourceRow: Identifiable {
     let errorCount: Int
 }
 
-struct GroupCardSkill: Identifiable {
+struct GroupCardSkill: Identifiable, Equatable {
     let id: String
     let label: String
     let description: String
     let isEnabled: Bool
     let sourceTitle: String?
     let highlightQuery: String?
+    let privateNote: String?
 
     init(
         id: String,
@@ -483,7 +516,8 @@ struct GroupCardSkill: Identifiable {
         description: String,
         isEnabled: Bool,
         sourceTitle: String? = nil,
-        highlightQuery: String? = nil
+        highlightQuery: String? = nil,
+        privateNote: String? = nil
     ) {
         self.id = id
         self.label = label
@@ -491,10 +525,11 @@ struct GroupCardSkill: Identifiable {
         self.isEnabled = isEnabled
         self.sourceTitle = sourceTitle
         self.highlightQuery = highlightQuery
+        self.privateNote = privateNote
     }
 }
 
-struct GroupCardTarget: Identifiable {
+struct GroupCardTarget: Identifiable, Equatable {
     let id: String
     let label: String
     let shortLabel: String
@@ -508,7 +543,7 @@ struct GroupCardStats: Equatable {
     let localPath: String?
 }
 
-struct GroupCardModel: Identifiable {
+struct GroupCardModel: Identifiable, Equatable {
     let id: String
     let title: String
     let showsRecentlyUpdatedIndicator: Bool
@@ -522,6 +557,7 @@ struct GroupCardModel: Identifiable {
     let health: String
     let warningCount: Int
     let errorCount: Int
+    let updateStatus: String?
     let skillSelection: SelectionState
     let targetSelection: SelectionState
     let stats: GroupCardStats
@@ -530,6 +566,7 @@ struct GroupCardModel: Identifiable {
     let skills: [GroupCardSkill]
     let targets: [GroupCardTarget]
     let saveState: SaveState
+    let privateNote: String?
 
     init(
         id: String,
@@ -545,6 +582,7 @@ struct GroupCardModel: Identifiable {
         health: String,
         warningCount: Int,
         errorCount: Int,
+        updateStatus: String? = nil,
         skillSelection: SelectionState,
         targetSelection: SelectionState,
         stats: GroupCardStats,
@@ -552,7 +590,8 @@ struct GroupCardModel: Identifiable {
         targetsLoading: Bool,
         skills: [GroupCardSkill],
         targets: [GroupCardTarget],
-        saveState: SaveState
+        saveState: SaveState,
+        privateNote: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -567,6 +606,7 @@ struct GroupCardModel: Identifiable {
         self.health = health
         self.warningCount = warningCount
         self.errorCount = errorCount
+        self.updateStatus = updateStatus
         self.skillSelection = skillSelection
         self.targetSelection = targetSelection
         self.stats = stats
@@ -575,6 +615,7 @@ struct GroupCardModel: Identifiable {
         self.skills = skills
         self.targets = targets
         self.saveState = saveState
+        self.privateNote = privateNote
     }
 
     var hasCustomDisplayName: Bool {
@@ -616,6 +657,31 @@ struct DocumentDescriptor: Identifiable, Equatable, Sendable {
     let metadata: [MetadataEntry]
     let renderCacheKey: String
     let externalURL: String?
+    let isEditable: Bool
+    let readOnlyReason: String?
+    let contentHash: String?
+
+    init(
+        id: String,
+        title: String,
+        path: String,
+        metadata: [MetadataEntry],
+        renderCacheKey: String,
+        externalURL: String?,
+        isEditable: Bool = false,
+        readOnlyReason: String? = nil,
+        contentHash: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.path = path
+        self.metadata = metadata
+        self.renderCacheKey = renderCacheKey
+        self.externalURL = externalURL
+        self.isEditable = isEditable
+        self.readOnlyReason = readOnlyReason
+        self.contentHash = contentHash
+    }
 
     var placeholderTab: DocumentTab {
         DocumentTab(
@@ -626,7 +692,10 @@ struct DocumentDescriptor: Identifiable, Equatable, Sendable {
             content: "",
             renderCacheKey: renderCacheKey,
             externalURL: externalURL,
-            isLoaded: false
+            isLoaded: false,
+            isEditable: isEditable,
+            readOnlyReason: readOnlyReason,
+            contentHash: contentHash
         )
     }
 }
@@ -640,6 +709,9 @@ struct DocumentTab: Identifiable, Equatable, Sendable {
     let renderCacheKey: String
     let externalURL: String?
     let isLoaded: Bool
+    let isEditable: Bool
+    let readOnlyReason: String?
+    let contentHash: String?
 
     init(
         id: String,
@@ -649,7 +721,10 @@ struct DocumentTab: Identifiable, Equatable, Sendable {
         content: String,
         renderCacheKey: String,
         externalURL: String?,
-        isLoaded: Bool = true
+        isLoaded: Bool = true,
+        isEditable: Bool = false,
+        readOnlyReason: String? = nil,
+        contentHash: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -659,6 +734,9 @@ struct DocumentTab: Identifiable, Equatable, Sendable {
         self.renderCacheKey = renderCacheKey
         self.externalURL = externalURL
         self.isLoaded = isLoaded
+        self.isEditable = isEditable
+        self.readOnlyReason = readOnlyReason
+        self.contentHash = contentHash
     }
 
     var descriptor: DocumentDescriptor {
@@ -668,7 +746,10 @@ struct DocumentTab: Identifiable, Equatable, Sendable {
             path: path,
             metadata: metadata,
             renderCacheKey: renderCacheKey,
-            externalURL: externalURL
+            externalURL: externalURL,
+            isEditable: isEditable,
+            readOnlyReason: readOnlyReason,
+            contentHash: contentHash
         )
     }
 }
@@ -942,6 +1023,7 @@ struct ImportGroupItem: Identifiable, Equatable {
     let canonicalRepo: String
     let preparationId: String?
     let preparationStatus: String?
+    let securityScan: SecurityScanSummaryViewData?
     let preparedAt: String?
     let expiresAt: String?
     let isInstalledLocally: Bool
@@ -967,6 +1049,7 @@ struct ImportGroupItem: Identifiable, Equatable {
         canonicalRepo: String,
         preparationId: String? = nil,
         preparationStatus: String? = nil,
+        securityScan: SecurityScanSummaryViewData? = nil,
         preparedAt: String? = nil,
         expiresAt: String? = nil,
         isInstalledLocally: Bool,
@@ -991,6 +1074,7 @@ struct ImportGroupItem: Identifiable, Equatable {
         self.canonicalRepo = canonicalRepo
         self.preparationId = preparationId
         self.preparationStatus = preparationStatus
+        self.securityScan = securityScan
         self.preparedAt = preparedAt
         self.expiresAt = expiresAt
         self.isInstalledLocally = isInstalledLocally

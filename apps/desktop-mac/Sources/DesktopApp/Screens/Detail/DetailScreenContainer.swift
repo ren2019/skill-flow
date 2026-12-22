@@ -17,6 +17,15 @@ final class DetailScreenState {
     var detailDocumentSelectionTokenByGroup: [String: UInt64] = [:]
     var detailDocumentSelectionTokenBySkill: [String: UInt64] = [:]
     var detailDocumentLoadRevision: UInt64 = 0
+    var privateNoteRevision: UInt64 = 0
+    var securityScanStateByLeafId: [String: SecurityScanViewState] = [:]
+    var editingDocumentId: String?
+    var editingDocumentOriginalContent = ""
+    var editingDocumentDraft = ""
+    var editingDocumentOpenedHash: String?
+    var editingDocumentError: String?
+    var isSavingDocument = false
+    var isUnsavedLeaveConfirmPresented = false
 }
 
 @MainActor
@@ -35,12 +44,20 @@ final class DetailScreenContainer {
     private let setSkillEnabledAction: (String, Bool, String) async -> Void
     private let toggleAllTargetsAction: (String) async -> Void
     private let setTargetEnabledAction: (String, Bool, Bool, String) async -> Void
+    private let retryConfigurationAction: (String) -> Void
+    private let securityScanProvider: (String, String, Bool) async -> SecurityScanViewState
+    private let saveSkillDocumentAction: (String, String, String, String, String) async throws -> BridgeResponse
+    private let onPrivateNoteChanged: () -> Void
+    private let workspaceMemoryStore = DesktopWorkspaceMemoryStore.makeShared()
     private var cachedDetailSourceId: String?
     private var cachedDetailRevision: String?
     var onRenameGroup: ((String, String, String) -> Void)?
     private var cachedDetailViewModel: DetailViewModel?
     private var cachedDocumentsByRenderCacheKey: [String: DocumentTab] = [:]
     private var documentTasksByRenderCacheKey: [String: Task<DocumentTab?, Never>] = [:]
+    private var securityScanTokensByLeafId: [String: UInt64] = [:]
+    private var securityScanTokenSeed: UInt64 = 0
+    private var pendingUnsavedLeaveAction: (() -> Void)?
     let screenState = DetailScreenState()
 
     private static func defaultGroupTagController(state: DesktopAppState) -> GroupTagController {
@@ -69,6 +86,10 @@ final class DetailScreenContainer {
         setSkillEnabled: @escaping (String, Bool, String) async -> Void = { _, _, _ in },
         toggleAllTargets: @escaping (String) async -> Void = { _ in },
         setTargetEnabled: @escaping (String, Bool, Bool, String) async -> Void = { _, _, _, _ in },
+        retryConfiguration: @escaping (String) -> Void = { _ in },
+        securityScanProvider: @escaping (String, String, Bool) async -> SecurityScanViewState = { _, _, _ in .unavailable },
+        saveSkillDocument: @escaping (String, String, String, String, String) async throws -> BridgeResponse = { _, _, _, _, _ in throw BridgeClientError.invalidResponse },
+        onPrivateNoteChanged: @escaping () -> Void = {},
         onRenameGroup: ((String, String, String) -> Void)? = nil
     ) {
         self.state = state
@@ -85,6 +106,10 @@ final class DetailScreenContainer {
         self.setSkillEnabledAction = setSkillEnabled
         self.toggleAllTargetsAction = toggleAllTargets
         self.setTargetEnabledAction = setTargetEnabled
+        self.retryConfigurationAction = retryConfiguration
+        self.securityScanProvider = securityScanProvider
+        self.saveSkillDocumentAction = saveSkillDocument
+        self.onPrivateNoteChanged = onPrivateNoteChanged
         self.onRenameGroup = onRenameGroup
     }
 
@@ -102,6 +127,10 @@ final class DetailScreenContainer {
         setSkillEnabled: @escaping (String, Bool, String) async -> Void = { _, _, _ in },
         toggleAllTargets: @escaping (String) async -> Void = { _ in },
         setTargetEnabled: @escaping (String, Bool, Bool, String) async -> Void = { _, _, _, _ in },
+        retryConfiguration: @escaping (String) -> Void = { _ in },
+        securityScanProvider: @escaping (String, String, Bool) async -> SecurityScanViewState = { _, _, _ in .unavailable },
+        saveSkillDocument: @escaping (String, String, String, String, String) async throws -> BridgeResponse = { _, _, _, _, _ in throw BridgeClientError.invalidResponse },
+        onPrivateNoteChanged: @escaping () -> Void = {},
         onRenameGroup: ((String, String, String) -> Void)? = nil
     ) {
         self.init(
@@ -118,7 +147,12 @@ final class DetailScreenContainer {
             toggleAllSkills: toggleAllSkills,
             setSkillEnabled: setSkillEnabled,
             toggleAllTargets: toggleAllTargets,
-            setTargetEnabled: setTargetEnabled
+            setTargetEnabled: setTargetEnabled,
+            retryConfiguration: retryConfiguration,
+            securityScanProvider: securityScanProvider,
+            saveSkillDocument: saveSkillDocument,
+            onPrivateNoteChanged: onPrivateNoteChanged,
+            onRenameGroup: onRenameGroup
         )
     }
 
@@ -127,6 +161,149 @@ final class DetailScreenContainer {
             return nil
         }
         return sourceId
+    }
+
+    func securityScanState(for leafId: String) -> SecurityScanViewState {
+        screenState.securityScanStateByLeafId[leafId] ?? .unavailable
+    }
+
+    func inspectSkillSecurity(sourceId: String, leafId: String, refresh: Bool = false) async {
+        securityScanTokenSeed &+= 1
+        let token = securityScanTokenSeed
+        securityScanTokensByLeafId[leafId] = token
+        screenState.securityScanStateByLeafId[leafId] = .loading
+        let result = await securityScanProvider(sourceId, leafId, refresh)
+        guard securityScanTokensByLeafId[leafId] == token else { return }
+        screenState.securityScanStateByLeafId[leafId] = result
+    }
+
+    func inspectGroupSecurity(sourceId: String, leafIds: [String]) async {
+        for leafId in leafIds {
+            if case .loaded = screenState.securityScanStateByLeafId[leafId] {
+                continue
+            }
+            if case .loading = screenState.securityScanStateByLeafId[leafId] {
+                continue
+            }
+            await inspectSkillSecurity(sourceId: sourceId, leafId: leafId, refresh: false)
+        }
+    }
+
+    func retrySkillSecurity(sourceId: String, leafId: String) async {
+        await inspectSkillSecurity(sourceId: sourceId, leafId: leafId, refresh: true)
+    }
+
+    var hasUnsavedEditingChanges: Bool {
+        screenState.editingDocumentId != nil
+            && screenState.editingDocumentDraft != screenState.editingDocumentOriginalContent
+    }
+
+    func requestLeaveWithUnsavedChanges(_ action: @escaping () -> Void) {
+        guard hasUnsavedEditingChanges else {
+            discardEditing()
+            action()
+            return
+        }
+        pendingUnsavedLeaveAction = action
+        screenState.isUnsavedLeaveConfirmPresented = true
+    }
+
+    func confirmDiscardAndLeave() {
+        let action = pendingUnsavedLeaveAction
+        pendingUnsavedLeaveAction = nil
+        screenState.isUnsavedLeaveConfirmPresented = false
+        discardEditing()
+        action?()
+    }
+
+    func cancelUnsavedLeave() {
+        pendingUnsavedLeaveAction = nil
+        screenState.isUnsavedLeaveConfirmPresented = false
+    }
+
+    func privateNote(sourceId: String, leafId: String? = nil) -> String {
+        _ = screenState.privateNoteRevision
+        let key = leafId.map { "skill:\(sourceId)\u{0}\($0)" } ?? "source:\(sourceId)"
+        return workspaceMemoryStore.privateNote(for: key)?.text ?? ""
+    }
+
+    @discardableResult
+    func savePrivateNote(_ text: String, sourceId: String, leafId: String? = nil) -> Bool {
+        let key = leafId.map { "skill:\(sourceId)\u{0}\($0)" } ?? "source:\(sourceId)"
+        let saved = workspaceMemoryStore.savePrivateNote(text, for: key)
+        if saved {
+            screenState.privateNoteRevision &+= 1
+            onPrivateNoteChanged()
+        } else {
+            toastPresenter(.error, L10n.string("toast.save.failed", locale: .current, arguments: [""]))
+        }
+        return saved
+    }
+
+    func beginEditing(_ document: DocumentTab) {
+        guard document.isEditable, document.title == "SKILL.md", document.isLoaded else { return }
+        screenState.editingDocumentId = document.id
+        screenState.editingDocumentOriginalContent = document.content
+        screenState.editingDocumentDraft = document.content
+        screenState.editingDocumentOpenedHash = document.contentHash
+        screenState.editingDocumentError = nil
+    }
+
+    func discardEditing() {
+        screenState.editingDocumentId = nil
+        screenState.editingDocumentOriginalContent = ""
+        screenState.editingDocumentDraft = ""
+        screenState.editingDocumentOpenedHash = nil
+        screenState.editingDocumentError = nil
+    }
+
+    func isEditing(_ document: DocumentTab) -> Bool {
+        screenState.editingDocumentId == document.id
+    }
+
+    func updateEditingDraft(_ content: String) {
+        screenState.editingDocumentDraft = content
+    }
+
+    func editingDraft(for document: DocumentTab) -> String {
+        isEditing(document) ? screenState.editingDocumentDraft : document.content
+    }
+
+    func saveEditingDocument(sourceId: String, leafId: String, document: DocumentTab) async {
+        guard isEditing(document), let openedHash = screenState.editingDocumentOpenedHash,
+              let groupPath = viewModel?.groupPath else { return }
+        let rootPath = URL(fileURLWithPath: groupPath).standardizedFileURL.path
+        let documentPath = URL(fileURLWithPath: document.path).standardizedFileURL.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard documentPath.hasPrefix(prefix) else {
+            screenState.editingDocumentError = "The document path is outside the managed source."
+            return
+        }
+        let relativePath = String(documentPath.dropFirst(prefix.count))
+        screenState.isSavingDocument = true
+        screenState.editingDocumentError = nil
+        do {
+            let response = try await saveSkillDocumentAction(
+                sourceId,
+                leafId,
+                relativePath,
+                openedHash,
+                screenState.editingDocumentDraft
+            )
+            guard response.ok else {
+                throw BridgeClientError.commandFailed(
+                    response.errors.map(\.message).joined(separator: "\n"),
+                    response: response
+                )
+            }
+            toastPresenter(.success, L10n.string("detail.document.saved", locale: .current))
+            securityScanTokensByLeafId.removeValue(forKey: leafId)
+            screenState.securityScanStateByLeafId.removeValue(forKey: leafId)
+            discardEditing()
+        } catch {
+            screenState.editingDocumentError = error.localizedDescription
+        }
+        screenState.isSavingDocument = false
     }
 
     var fallbackRow: SourceRow? {
@@ -276,6 +453,10 @@ final class DetailScreenContainer {
 
     func toggleAllTargets(sourceId: String) async {
         await toggleAllTargetsAction(sourceId)
+    }
+
+    func retryConfiguration(sourceId: String) {
+        retryConfigurationAction(sourceId)
     }
 
     func setTargetEnabled(

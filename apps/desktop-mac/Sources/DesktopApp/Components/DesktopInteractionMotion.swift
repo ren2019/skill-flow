@@ -45,20 +45,6 @@ enum DesktopCardClickPolicy {
     }
 }
 
-struct DesktopRowHoverModifier: ViewModifier {
-    let isHovered: Bool
-    let overlayColor: Color
-
-    func body(content: Content) -> some View {
-        content
-            .overlay {
-                overlayColor
-                    .opacity(isHovered ? DesktopMotionTokens.rowHoverOpacityDelta : 0)
-            }
-            .animation(.easeOut(duration: DesktopMotionTokens.hoverDuration), value: isHovered)
-    }
-}
-
 private struct DesktopMotionButtonStyle: ButtonStyle {
     let kind: DesktopMotionButtonKind
     let theme: DesktopThemeMode
@@ -104,18 +90,20 @@ private struct DesktopMotionButtonStyledLabel<Label: View>: View {
         label
             .scaleEffect(scale)
             .overlay {
-                RoundedRectangle(cornerRadius: kind.cornerRadius)
-                    .fill(AppTheme.toolbarButtonBackground(for: theme))
-                    .opacity(overlayOpacity)
+                if overlayOpacity > 0 {
+                    RoundedRectangle(cornerRadius: kind.cornerRadius)
+                        .fill(AppTheme.toolbarButtonBackground(for: theme))
+                        .opacity(overlayOpacity)
+                }
             }
             .animation(.easeOut(duration: DesktopMotionTokens.hoverDuration), value: isHovered)
             .animation(.easeInOut(duration: DesktopMotionTokens.pressDuration), value: isPressed)
             .onHover { hovering in
                 guard isEnabled, !isActive else {
-                    isHovered = false
+                    if isHovered { isHovered = false }
                     return
                 }
-                isHovered = hovering
+                if isHovered != hovering { isHovered = hovering }
             }
     }
 }
@@ -253,18 +241,20 @@ private struct DesktopMotionChipStyledLabel<Label: View>: View {
         label
             .scaleEffect(scale)
             .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(AppTheme.toolbarButtonBackground(for: theme))
-                    .opacity(overlayOpacity)
+                if overlayOpacity > 0 {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(AppTheme.toolbarButtonBackground(for: theme))
+                        .opacity(overlayOpacity)
+                }
             }
             .animation(.easeOut(duration: DesktopMotionTokens.hoverDuration), value: isHovered)
             .animation(.easeInOut(duration: DesktopMotionTokens.pressDuration), value: isPressed)
             .onHover { hovering in
                 guard isEnabled else {
-                    isHovered = false
+                    if isHovered { isHovered = false }
                     return
                 }
-                isHovered = hovering
+                if isHovered != hovering { isHovered = hovering }
             }
     }
 }

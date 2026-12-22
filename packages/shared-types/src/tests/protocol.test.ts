@@ -21,10 +21,13 @@ describe("bridge protocol", () => {
   test("derives supported bridge commands from one catalog", () => {
     expect(BRIDGE_COMMAND_NAMES).toEqual([
       "bootstrap",
+      "scan-external-candidates",
       "list",
       "inspect-state-migration",
       "migrate-state",
       "inspect",
+      "inspect-router",
+      "inspect-skill-security",
       "inspect-enrichment",
       "search-import-groups",
       "scan-local-import-groups",
@@ -39,6 +42,7 @@ describe("bridge protocol", () => {
       "restore-collection-sources",
       "doctor",
       "adopt-external-source",
+      "migrate-external-skill",
       "configure-external-source",
       "external-status",
       "external-update",
@@ -46,9 +50,20 @@ describe("bridge protocol", () => {
       "usage-snapshot",
       "add",
       "apply",
+      "check-updates",
       "update",
       "uninstall",
+      "upsert-project",
+      "forget-project",
+      "select-project-scope",
+      "project-scope-status",
+      "sync-project-scope",
+      "set-project-skill-override",
+      "save-skill-document",
       "save-settings",
+      "agent-effective-view",
+      "copy-agent-configuration",
+      "bulk-source-operation",
     ]);
 
     for (const command of BRIDGE_COMMAND_NAMES) {

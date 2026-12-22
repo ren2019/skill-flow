@@ -22,6 +22,7 @@ BUILD_VERSION=""
 DEV_SUFFIX=""
 VOLNAME="$APP_DISPLAY_NAME"
 SKIP_JS_BUILD=0
+CLEAN_SWIFT_SCRATCH=""
 
 usage() {
   cat <<'EOF'
@@ -31,7 +32,9 @@ Options:
   --arch <arm64|x86_64|universal>  Build architecture. Default: universal
   --output <dir>                   Output root. Default: dist/desktop-mac
   --skip-js-build                  Reuse existing CLI/package dist output
-  --dev                            Mark artifacts as dev packages
+  --dev                            Mark artifacts as dev packages (reuses SwiftPM scratch cache)
+  --clean                          Force a clean SwiftPM scratch directory before building
+  --no-clean                       Reuse existing SwiftPM scratch directories during release builds
   --help                           Show this help
 EOF
 }
@@ -54,6 +57,14 @@ while [[ $# -gt 0 ]]; do
       BUILD_MODE="dev"
       DEV_SUFFIX="-dev"
       VOLNAME="$APP_DISPLAY_NAME Dev"
+      shift
+      ;;
+    --clean)
+      CLEAN_SWIFT_SCRATCH=1
+      shift
+      ;;
+    --no-clean)
+      CLEAN_SWIFT_SCRATCH=0
       shift
       ;;
     --help|-h)
@@ -87,7 +98,7 @@ require_command() {
 require_command npm
 require_command swift
 require_command xcrun
-require_command hdiutil
+require_command diskutil
 require_command plutil
 require_command lipo
 require_command node
@@ -123,6 +134,7 @@ rm -rf "$APP_BUNDLE" "$DMG_PATH" "$HELPER_STAGE" "$DMG_STAGE" "$WORK_DIR"
 mkdir -p "$OUTPUT_ARCH_DIR" "$WORK_DIR" "$NODE_RUNTIME_CACHE_DIR"
 
 cd "$ROOT_DIR"
+node "$ROOT_DIR/scripts/release/sync-builtin-source-resource.mjs"
 if [[ "$SKIP_JS_BUILD" -eq 0 ]]; then
   npm run build
 fi
@@ -130,27 +142,41 @@ fi
 build_swift_binary() {
   local target_arch="$1"
   local scratch_dir="$DESKTOP_DIR/.build/package-$target_arch"
+  local shared_cache_dir="$DESKTOP_DIR/.build/spm-cache"
   local triple="$target_arch-apple-macosx$DEFAULT_MIN_MACOS"
+  local should_clean="${CLEAN_SWIFT_SCRATCH:-}"
   local binary_path
   local bin_dir
 
-  mkdir -p "$scratch_dir"
-  swift build \
-    --package-path "$DESKTOP_DIR" \
-    --scratch-path "$scratch_dir" \
-    --sdk "$SDK_PATH" \
-    --triple "$triple" \
-    -c release \
-    --product "$EXECUTABLE_NAME" >/dev/null
+  if [[ -z "$should_clean" ]]; then
+    if [[ "$BUILD_MODE" == "dev" ]]; then
+      should_clean=0
+    else
+      should_clean=1
+    fi
+  fi
+
+  if [[ "$should_clean" -eq 1 ]]; then
+    rm -rf "$scratch_dir"
+  fi
+  mkdir -p "$scratch_dir" "$shared_cache_dir"
+
+  local swift_args=(
+    --package-path "$DESKTOP_DIR"
+    --scratch-path "$scratch_dir"
+    --cache-path "$shared_cache_dir"
+    --sdk "$SDK_PATH"
+    --triple "$triple"
+    -c release
+  )
+  if [[ -d "$scratch_dir/checkouts" ]] || { [[ -f "$DESKTOP_DIR/Package.resolved" ]] && [[ -n "$(ls -A "$shared_cache_dir/repositories" 2>/dev/null)" ]]; }; then
+    swift_args+=(--disable-automatic-resolution)
+  fi
+
+  swift build "${swift_args[@]}" --product "$EXECUTABLE_NAME" >/dev/null
 
   bin_dir="$(
-    swift build \
-      --package-path "$DESKTOP_DIR" \
-      --scratch-path "$scratch_dir" \
-      --sdk "$SDK_PATH" \
-      --triple "$triple" \
-      -c release \
-      --show-bin-path
+    swift build "${swift_args[@]}" --show-bin-path
   )"
 
   binary_path="$bin_dir/$EXECUTABLE_NAME"
@@ -403,11 +429,10 @@ mkdir -p "$DMG_STAGE"
 cp -R "$APP_BUNDLE" "$DMG_STAGE/"
 ln -s /Applications "$DMG_STAGE/Applications"
 
-hdiutil create \
-  -volname "$VOLNAME" \
-  -srcfolder "$DMG_STAGE" \
-  -ov \
-  -format UDZO \
+diskutil image create from \
+  --volumeName "$VOLNAME" \
+  --format UDZO \
+  "$DMG_STAGE" \
   "$DMG_PATH" >/dev/null
 
 rm -rf "$HELPER_STAGE" "$DMG_STAGE"

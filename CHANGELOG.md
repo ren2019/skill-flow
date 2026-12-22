@@ -4,6 +4,344 @@ All notable changes to `skill-flow` will be documented in this file.
 
 ## Unreleased
 
+## v1.8.2 - 2026-12-16
+
+### Added
+
+- Added explicit CLI commands for local source private notes: `skill-flow note get <sourceId>`, `skill-flow note set <sourceId> (--text <value> | --text-file <file|->)`, and `skill-flow note clear <sourceId>`, with `--json`, `--dry-run`, and `--expected-revision <revision>` optimistic concurrency protection (`NOTE_CONFLICT`).
+- Declared `note get`, `note set`, and `note clear` in `CLI_COMMAND_MANIFEST` (`skill-flow contract --json`) and the agent handbook (`skill-flow skill`), and documented the contract in `docs/contracts/README.md`, `README.md`, and `README.zh.md`.
+- Added lock-free zero-write `readReadonly()` / `readNoteReadonly()` and atomic `compareAndSetNote()` to `DesktopWorkspaceStore`, preserving strict isolation from core authority files (`manifest.json`, `lock.json`, `preferences.json`) and target deployments.
+- Added unit, CLI contract, and Swift/CLI cross-platform parity tests for source private notes.
+
+### Changed
+
+- Updated macOS desktop `MainViewModel` workspace refreshes (`refreshList` and `refreshFromExternalStateChangeIfNeeded`) to reload local private notes from `desktop.json`.
+
+## v1.8.1 - 2026-12-15
+
+### Added
+
+- Added regression coverage for external authority-state synchronization and non-blocking Home update actions.
+
+### Fixed
+
+- Fixed Home update button and single-group update actions appearing unresponsive by removing blocking synchronous `checkUpdates` calls, queuing updates immediately, and showing `isUpdatingAnyGroup` progress feedback in the Home toolbar.
+- Fixed CLI-added or modified skills requiring a desktop restart by watching `~/.skillflow` with `AuthorityStateWatcher` (DispatchSource events, a 2-second stat fallback, 350ms debounce, and fingerprint comparison) and incrementally refreshing when the window becomes active.
+
+## v1.8.0 - 2026-12-15
+
+### Added
+
+- Added an Agent-First CLI surface: first-class `skill` handbook, `contract` self-description, `inspect`, `apply`, `enable`, `disable`, `only`, two-stage `import preview` / `import prepare` / `import commit`, `check-updates`, `update`, `doctor --readonly` / `--project`, `security scan`, `project list|add|remove|select|status|sync`, `usage snapshot`, and `router status` commands, plus compact/filterable `list` and `find --json` views.
+- Added pure read-only planning and snapshots (`listWorkflowsReadonly`, `planSourceMutation`, `hasActiveRecoveryJournal`) so metadata inspection, `--dry-run` operations, and `doctor --readonly` never initialize or mutate state.
+- Added explicit agent guardrails: non-TTY interactive commands fail fast with exit code `2` (`NON_INTERACTIVE_REQUIRED`), destructive commands require `--yes` in non-TTY mode with exit code `4` (`CONFIRMATION_REQUIRED`), and exit codes `0`/`1`/`2`/`3`/`4` are documented in `contract --json`.
+- Added `npm run cli:install-local` to build, pack, install, and verify the local global `skill-flow` CLI.
+
+### Changed
+
+- **Clean Break**: All CLI `--json` commands now emit a single unified `CliEnvelopeV1` object (`{ schemaVersion: 1, ok, command, data, warnings, errors, meta }`) on stdout with progress on stderr, replacing previous raw `--json` payloads. `bridge --json` is explicitly exempt and continues to emit raw Bridge Protocol 1.0 `BridgeResponse` objects for `desktop-mac`.
+- Rewrote `skills/edit-skill/SKILL.md` around first-class CLI commands, `--json` envelopes, token controls (`--compact`, `--limit`, `--fields`), and safety levels.
+- Enabled esbuild code splitting for the published CLI bundle.
+
+### Fixed
+
+- Fixed `inspect-router` to support filtering by `sourceId` and to return `SOURCE_NOT_FOUND` for unknown sources.
+- Fixed `check-updates` to support non-persisting read-only checks via `persistCache: false`, and kept Bridge `scan-external-candidates` refresh compatibility and `update` `checkToken` forwarding without weakening mutation-lock re-checks.
+- Fixed the TUI add flow to forward `requestedSkills` and `requestedAgents` into preparation state, and aligned invalid `import-manifest` usage failures with exit code `2`.
+
+## v1.7.1 - 2026-12-07
+
+### Fixed
+
+- Fixed single-agent enable/disable toggles failing with a false conflict state on installed skill groups (such as groups with only hidden or partial agent bindings) by validating `.setTarget` edits and stale-selection checks against workspace available agents instead of per-source enabled `bindings.targets` keys, and always permitting disabling already-enabled agents.
+- Fixed `SourceManagement` workspace parsing order so `availableTargets` and source `enabledTargets` are merged into `detectedTargets` before snapshots are applied to `GroupConfiguration`.
+- Fixed Import page edits on already-installed groups silently dropping hidden enabled agents during single-target or toggle-all edits, and resolved preview skill identifiers via `importLeafId` in `saveImportConfiguration` so toggling skills or agents no longer enters a false conflict state.
+- Fixed `GroupConfiguration` save response parsing to honor backend-acknowledged `draft.selectedLeafIds` and `draft.enabledTargets` when `summary` uses the nested `WorkflowSummary` shape.
+- Deflaked timing-sensitive macOS desktop CI tests for bridge execution, termination coordination, and detail document store.
+
+## v1.7.0 - 2026-12-07
+
+### Added
+
+- Added Skill Router context-compression projection mode with unified deterministic token budget estimation (`char-estimate-v1`), supporting Claude Code and Codex with safe fallback to direct projection for unsupported or shared-directory targets, plus CLI `router` commands and Settings controls.
+- Added local zero-network static security scanning (`skillscan-ts-v3`, `inspect-skill-security`) with high-precision rules, warning vs. informational note separation, collapsible Detail security inspection, and high-risk import confirmation across CLI, Bridge, and macOS Desktop.
+- Added project-scope Git isolation via `.git/info/exclude` / `.gitignore` and Git worktree shared-metadata resolution, along with per-project Claude Code `skillOverrides` (`project-scope-status`, `sync-project-scope`, `set-project-skill-override`) and sidebar project management.
+- Added check-only upstream update detection (`check-updates`) with added/removed skill diffs, `Changed here` local-edit protection, automatic `~/.skillflow/backups/` archives before destructive updates, and background auto-update preferences.
+- Added inline `SKILL.md` editing for managed local skills (`save-skill-document`), a New Local Skill wizard (`create-local-skill`), and private per-group/per-skill notes stored in `desktop.json` with Home Group Card preview slots, Detail resizable note editors, and live sync.
+- Added per-agent effective skill inspection (`agent-effective-view`) with unified token totals, scope-aware enable/disable all, streamlined A→B configuration sync dialog (`copy-agent-configuration`, Merge or Replace), and multi-select bulk operations (`bulk-source-operation`).
+- Added unified Local Discovery in Import (`scan-external-candidates`) with explicit adopt-to-managed (`migrate-external-skill`), link-in-place, or hash-bound ignore actions, relocated backup/duplicate filtering, `~/.agents/skills` shared-root inheritance notices, and global Symlink/Copy deployment strategy with drift protection.
+
+### Changed
+
+- Reorganized Settings into 5 focused sections (`Appearance & Display`, `Agent Management`, `Skill Sync & Updates`, `Context Saving`, `App & Maintenance`), wired macOS Login at Launch to `SMAppService.mainApp`, and removed obsolete settings.
+- Polished Group Card status badges with semantic tinted capsules, hover popovers, and click-to-inspect; aligned Home card heights with uniform note slots; clamped Home grid/header widths to viewport; and hid vertical scroll indicators across main window screens.
+- Optimized apply reconciliation, state writes, and macOS Desktop UI hot paths while hardening updater termination handoff, relaunch retries, and historical bug property suites.
+
+## v1.6.31 - 2026-12-04
+
+### Changed
+
+- Kept the Settings update progress button compact and single-line with percentage-only download progress, `attempt/max` reconnect progress, monospaced digits, and a one-line limit while retaining full byte details in the row description.
+- Added a direct `Restart and update` button to the Settings Application Update row when a verified update is ready to install and no protected operations are active.
+- Aborted active modal sessions alongside ending attached sheets and tightened relaunch termination retry and fallback timing to `200ms + 400ms` for faster restarts from modal sheets.
+
+## v1.6.30 - 2026-12-04
+
+### Fixed
+
+- Fixed the macOS updater restart hang from the Update Detail sheet by dismissing attached modal sheets before termination and adding a short fallback exit after spawning the detached relaunch helper.
+- Preserved the selected locale in the Update Detail sheet across Settings, Home, and Menu Bar entry points, including the explicit localized `Open releases` button label.
+
+## v1.6.29 - 2026-12-04
+
+### Changed
+
+- Reordered the Settings Application Update section to show `Current version`, `Update mode`, `Check for updates`, and `Open releases` in that sequence.
+
+## v1.6.28 - 2026-12-04
+
+### Fixed
+
+- Fixed a Settings update download progress crash at 1% caused by passing an `Int` to a `%@` format specifier.
+- Hardened `L10n` formatting against format specifier and argument mismatches.
+- Completed missing Japanese `configuration.status.*` strings and added cross-locale key and specifier parity tests.
+- Fixed in-app updater restart hangs by terminating the running app after spawning the detached relaunch helper.
+- Isolated downloaded update archives by version to prevent cross-version Range resume corruption and prevented concurrent download re-entry.
+- Moved SHA-256 verification and installation off `@MainActor`, handled ad-hoc `TeamIdentifier=not set` cleanly, and removed stale download archives during bootstrap.
+
+## v1.6.27 - 2026-12-04
+
+### Changed
+
+- Unified macOS application update automation toggles into a single Update Mode dropdown with Manual only, Check & notify, and Check & download modes.
+- Added backward-compatible UserDefaults preference migration for the unified update mode.
+- Localized up-to-date relative check timestamps and the "just now" state across English, Simplified Chinese, and Japanese.
+
+## v1.6.26 - 2026-12-04
+
+### Added
+
+- Added project-scope projection isolation with revision-guarded `expectedUpdatedAt` writes and unavailable-project folding.
+- Added a translucent accent highlight for the active project scope.
+- Added the unified macOS application updater with resumable streaming downloads, mandatory SHA-256, `TeamIdentifier`, and Rosetta `arm64` validation.
+
+### Changed
+
+- Reworked application update staging and installation around `.app`-less staging, `osascript` administrator elevation, `setsid` relaunch, and quit-time swapping with `waitingForIdle` coordination.
+- Shared `AppUpdateIndicatorButton` across desktop surfaces, with 72-hour dismissal and Settings freshness and preference controls.
+
+## v1.6.25 - 2026-12-03
+
+### Fixed
+
+- Project scopes with no persisted configuration now start with empty Skill and Agent selections instead of inheriting the global configuration.
+- Project Group Cards and project inspection no longer report Skills or Agents as enabled before they have been applied to the project.
+
+## v1.6.24 - 2026-12-03
+
+### Added
+
+- Added complete recent-project listing with pagination metadata and desktop refresh coverage.
+- Added Agent session project-path discovery improvements with source-specific parsing and parser-cache invalidation.
+- Added project-scope Skill and Agent configuration coverage for desktop refresh and relaunch flows.
+
+### Fixed
+
+- Removed the ten-project limit from the desktop recent-project list.
+- Preserved discovered projects through cache-backed refreshes and desktop restarts.
+
+## v1.6.23 - 2026-12-01
+
+### Added
+
+- Added shared Installed Group configuration state across the Import, Home, Detail, and menu bar surfaces.
+- Added queued configuration saves, retryable failures, conflict detection, read-only handling, and project-scope isolation.
+
+### Changed
+
+- Installed Group edits now preserve the latest user intent while a save is in flight.
+- Desktop configuration saves now use the shared mutation coordinator and expose their state in the UI.
+
+## v1.6.22 - 2026-12-01
+
+### Fixed
+
+- Removed Swift concurrency warnings from the desktop window activation path.
+- Replaced the deprecated `hdiutil create` packaging command with `diskutil image create from`.
+- Cleared the dedicated Swift packaging scratch directory before each desktop build to avoid stale module cache warnings.
+
+## v1.6.21 - 2026-11-29
+
+### Added
+
+- Added the built-in `ask-skillflow` skill for finding and comparing local skills through the machine-readable `skill-flow find` command.
+- Packaged `ask-skillflow` with its OpenAI agent metadata in the built-in Skill Flow source.
+
+### Changed
+
+- Refreshes an existing built-in Skill Flow source when packaged resources change during bootstrap.
+- Preserves existing skill selections and agent targets while registering newly packaged built-in skills.
+
+### Fixed
+
+- Existing installations now discover and register new built-in skills after upgrading Skill Flow.
+
+## v1.6.20 - 2026-11-25
+
+### Changed
+
+- Upgraded the interactive CLI TUI to Ink 8 with React 19.3 and raised the CLI runtime requirement to Node.js 22 or newer.
+- Updated the TUI terminal output typing for Ink 8 while preserving terminal resize and width handling.
+
+### Fixed
+
+- Refreshed the lockfile so clean installs resolve Ink 8 instead of the blocked Ink 6.8 package.
+
+## v1.6.19 - 2026-11-20
+
+### Added
+
+- Added desktop metadata, labels, short labels, paths, and identity colors for ten built-in icon-backed agents, including Antigravity, DeepSeek Harness, Junie, Mistral Vibe, OpenHands, Qoder, Qwen Code, Zencoder, Kilo Code, and Goose.
+
+### Changed
+
+- Added a separate Antigravity desktop configuration entry so its global skills mount at `~/.gemini/config/skills` and its project skills use `.agents/skills` alongside Gemini CLI.
+
+### Fixed
+
+- Detects Antigravity installations under both `~/.gemini/config` and `~/.gemini/antigravity` while preserving the existing write location.
+
+## v1.6.18 - 2026-11-06
+
+### Added
+
+- Added shared Agent display ordering across Home, Group Cards, Import, Menu Bar, and Settings.
+- Added measured overflow popovers for dense Agent and Skill rows in Group Cards.
+- Added durable desktop workspace persistence for Agent visibility and group tags under the Skill Flow state root.
+- Added CLI first-use guidance after `add`, including the registered group and the next `list --ids` step.
+
+### Changed
+
+- Sorted Home Source Type and default Tag filters by the number of associated Groups within the active Project Scope.
+- Preserved hidden Agent preference slots and migrated historical tag ordering into explicit default or custom modes.
+
+### Fixed
+
+- Prevented desktop presentation state from being lost or overwritten by stale cross-process snapshots during upgrades and relaunches.
+- Kept Group Card, sidebar, Import, and Settings Agent ordering synchronized after drag and restart.
+
+## v1.6.17 - 2026-11-01
+
+### Fixed
+
+- Prevented project-scope persistence from overwriting Agent display preferences with stale state during app upgrades or overlapping launches.
+- Reloaded the latest shared group-tag collection before initializing missing group entries, preventing stale snapshots from clearing saved tags.
+- Added regression coverage for overlapping desktop package writes and kept release metadata aligned across the workspace.
+
+
+## v1.6.16 - 2026-10-28
+
+### Added
+
+- Added `agent-qa`, Vercel Skills, and Matt Pocock's engineering skills to the desktop recommendation catalog.
+- Added unified built-in source metadata shared by core source discovery and desktop recommendations.
+
+### Changed
+
+- Ordered recommendation Groups by their category sequence instead of appending newly added Groups at the end.
+- Updated desktop status icons and import action states for queued, loading, success, timeout, and failure states.
+
+### Fixed
+
+- Preserved real mouse click behavior for Agent and Skill controls in Home Group cards.
+
+
+## v1.6.15 - 2026-10-27
+
+### Fixed
+
+- Activated the macOS main window reliably after launch so real mouse events reach Skill Flow instead of the previously active application.
+- Removed the inactive whole-card gesture from Home group cards so Agent and Skill controls receive direct mouse hit testing.
+- Preserved the normal saving state and existing group configuration while fixing real mouse clicks.
+
+
+## v1.6.14 - 2026-10-27
+
+### Added
+
+- Curated the built-in skill discovery catalog around 12 general, engineering, QA, browser, frontend, and Chinese content sources.
+- Added scoped built-in catalog entries for agent-qa, Vercel Skills, agent-browser, Vercel Agent Skills, and Matt Pocock's engineering skills.
+
+### Changed
+
+- Limited checked-out built-in catalog search results to the same five results per source as remote catalog searches.
+- Removed low-signal, duplicate, redirected, and narrowly focused sources from the default built-in recommendation list while keeping them available through explicit source addition.
+
+## v1.6.13 - 2026-10-26
+
+### Fixed
+
+- Preserved the saved desktop skill list when workspace bootstrap is blocked by an interrupted-operation recovery error.
+- Added a warning state and a persisted-list fallback instead of presenting an empty Home screen after restart.
+- Split a Swift usage-ranking expression so the release build remains compatible with the current Swift compiler.
+
+## v1.6.12 - 2026-10-18
+
+### Fixed
+
+- Ended each desktop group card's loading state as soon as that group finishes during Update All, including unchanged and failed groups, without waiting for the rest of the batch.
+- Kept queued and updating states synchronized with per-source progress while preserving the existing UI and protected update ordering.
+- Ignored stale or duplicate progress frames and cleared pending loading states after bridge failure or timeout.
+
+## v1.6.11 - 2026-10-03
+
+### Changed
+
+- Included source locators alongside stable IDs in `skill-flow list --ids` and clarified first-use installation and configuration guidance.
+- Consolidated protected-operation recovery and removed redundant desktop bridge and project-inspection forwarding layers.
+- Centralized managed source lifecycle orchestration for add, import, update, repair, and uninstall flows.
+- Kept CLI, TUI, desktop bridge, and persisted state contracts stable while reducing runtime composition-root responsibilities.
+
+### Fixed
+
+- Prevented duplicate warnings from being returned during failed source updates.
+
+## v1.6.10 - 2026-09-18
+
+### Changed
+
+- Updated the CLI and all internal workspace packages from `1.6.9` to `1.6.10`.
+
+### Fixed
+
+- Isolated linked Group import and update recovery transactions to the Group being changed, so unrelated deployment drift can no longer surface as a `502` bridge failure.
+- Preserved collision-safe deployment naming from the full enabled Group set without applying neighboring Groups inside the active transaction.
+
+## v1.6.9 - 2026-09-15
+
+### Added
+
+- Added read-only Project Doctor diagnostics for explicit project paths through the CLI and shared runtime.
+
+### Changed
+
+- Kept the desktop surface focused on existing global maintenance behavior; Project Doctor reports are CLI-only.
+
+### Fixed
+
+- Preserved unavailable project-path attribution and uncertainty across deployment naming alternatives.
+
+## v1.6.8 - 2026-09-12
+
+### Added
+
+- Added read-only `agents/*.yaml` / `*.yml` document tabs and file-tree entries in the macOS Skill detail view.
+- Added supported `references/*.md` entries to the Skill file tree, with direct selection of every supported document.
+
+### Fixed
+
+- Rendered YAML files as syntax-highlighted code blocks without parsing metadata, including safe handling of embedded Markdown fences.
+
 ## v1.6.7 - 2026-09-01
 
 ### Changed

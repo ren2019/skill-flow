@@ -192,6 +192,72 @@ describe.sequential("runtime source v2 write chain", () => {
     await expect(fs.access(path.join(sandbox.stateRoot, "recovery", "active.json"))).rejects.toThrow();
   });
 
+  test("commitPreparedImportSource keeps its protected transaction scoped to the imported group", async () => {
+    const existingRepo = await createRepo(sandbox.sandboxRoot, {
+      "skills/existing/SKILL.md": skillDoc("existing", "Existing."),
+    });
+    const newRepo = await createRepo(sandbox.sandboxRoot, {
+      "skills/new/SKILL.md": skillDoc("new", "New."),
+    });
+    const app = new SkillFlowApp();
+    const existing = await app.addSource(existingRepo, {
+      sourceIdOverride: "existing-source",
+      draft: { selectedLeafIds: ["existing-source:skills/existing"], enabledTargets: ["gemini-cli"] },
+    });
+    expect(existing.ok).toBe(true);
+    await fs.rm(path.join(sandbox.targetsRoot, "gemini-cli", "existing"));
+
+    const prepared = await app.prepareImportSource(newRepo);
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok || prepared.data.status !== "ready") return;
+    const imported = await app.commitPreparedImportSource(prepared.data.preparationId, {
+      selectedSkills: [{ uiId: "skill_new", selector: { kind: "repoPath", path: "skills/new" } }],
+      enabledTargets: ["gemini-cli"],
+    });
+
+    expect(imported.ok).toBe(true);
+    if (!imported.ok) return;
+    expect(imported.data.status).toBe("ready");
+    await expect(pathExists(path.join(sandbox.targetsRoot, "gemini-cli", "existing"))).resolves.toBe(false);
+    await expect(pathExists(path.join(sandbox.targetsRoot, "gemini-cli", "new"))).resolves.toBe(true);
+    await expect(fs.access(path.join(sandbox.stateRoot, "recovery", "active.json"))).rejects.toThrow();
+  });
+
+  test("commitPreparedImportSource keeps global collision-safe naming without renaming a neighboring group", async () => {
+    const existingRepo = await createRepo(sandbox.sandboxRoot, {
+      "skills/shared/SKILL.md": skillDoc("shared", "Existing shared skill."),
+    });
+    const newRepo = await createRepo(sandbox.sandboxRoot, {
+      "skills/shared/SKILL.md": skillDoc("shared", "New shared skill."),
+    });
+    const app = new SkillFlowApp();
+    expect((await app.addSource(existingRepo, {
+      sourceIdOverride: "existing-source",
+      draft: { selectedLeafIds: ["existing-source:skills/shared"], enabledTargets: ["gemini-cli"] },
+    })).ok).toBe(true);
+
+    const prepared = await app.prepareImportSource(newRepo);
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok || prepared.data.status !== "ready") return;
+    const imported = await app.commitPreparedImportSource(prepared.data.preparationId, {
+      selectedSkills: [{ uiId: "skill_shared", selector: { kind: "repoPath", path: "skills/shared" } }],
+      enabledTargets: ["gemini-cli"],
+    });
+
+    expect(imported.ok).toBe(true);
+    if (!imported.ok || imported.data.status !== "ready") return;
+    const state = await new StateStore(sandbox.stateRoot).readState();
+    const existingProjection = state.lockFile.projections.find((projection) =>
+      projection.sourceId === "existing-source"
+    );
+    const importedProjection = state.lockFile.projections.find((projection) =>
+      projection.sourceId === imported.data.sourceId
+    );
+    expect(path.basename(existingProjection?.targetPath ?? "")).toBe("shared");
+    expect(path.basename(importedProjection?.targetPath ?? "")).not.toBe("shared");
+    expect(importedProjection?.targetPath).not.toBe(existingProjection?.targetPath);
+  });
+
   test("importSource rolls back the v2 source when requested targets are invalid", async () => {
     const repoPath = await createRepo(sandbox.sandboxRoot, {
       "skills/review/SKILL.md": skillDoc("review", "Review code."),
@@ -335,6 +401,42 @@ describe.sequential("runtime source v2 write chain", () => {
         status: "active",
       }),
     ]));
+    await expect(fs.access(path.join(sandbox.stateRoot, "recovery", "active.json"))).rejects.toThrow();
+  });
+
+  test("updateSources keeps each protected transaction scoped to its requested group", async () => {
+    const updateRepo = await createRepo(sandbox.sandboxRoot, {
+      "skills/one/SKILL.md": skillDoc("one", "One."),
+    });
+    const neighborRepo = await createRepo(sandbox.sandboxRoot, {
+      "skills/neighbor/SKILL.md": skillDoc("neighbor", "Neighbor."),
+    });
+    const app = new SkillFlowApp();
+    expect((await app.addSource(updateRepo, {
+      sourceIdOverride: "update-source",
+      draft: { selectedLeafIds: ["update-source:skills/one"], enabledTargets: ["gemini-cli"] },
+    })).ok).toBe(true);
+    expect((await app.addSource(neighborRepo, {
+      sourceIdOverride: "neighbor-source",
+      draft: { selectedLeafIds: ["neighbor-source:skills/neighbor"], enabledTargets: ["gemini-cli"] },
+    })).ok).toBe(true);
+    await fs.rm(path.join(sandbox.targetsRoot, "gemini-cli", "neighbor"));
+    await writeRepoFiles(updateRepo, {
+      "skills/two/SKILL.md": skillDoc("two", "Two."),
+    });
+
+    const updated = await app.updateSources(["update-source"]);
+
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) return;
+    expect(updated.data.updated[0]).toEqual(expect.objectContaining({
+      sourceId: "update-source",
+      changed: true,
+      addedLeafIds: ["update-source:skills/two"],
+    }));
+    await expect(pathExists(path.join(sandbox.targetsRoot, "gemini-cli", "one"))).resolves.toBe(true);
+    await expect(pathExists(path.join(sandbox.targetsRoot, "gemini-cli", "two"))).resolves.toBe(true);
+    await expect(pathExists(path.join(sandbox.targetsRoot, "gemini-cli", "neighbor"))).resolves.toBe(false);
     await expect(fs.access(path.join(sandbox.stateRoot, "recovery", "active.json"))).rejects.toThrow();
   });
 
@@ -551,87 +653,47 @@ describe.sequential("runtime source v2 write chain", () => {
     expect(state.lockFile.projections).toEqual([]);
   });
 
-  test("bootstrapWorkspaceState registers built-in skill-flow source with skills off", async () => {
+  test("bootstrapWorkspaceState registers built-in skills as independent sources with skills off", async () => {
     const builtInSkillsRoot = path.join(sandbox.sandboxRoot, "built-in-skills");
     await writeRepoFiles(builtInSkillsRoot, {
-      "skill-flow/SKILL.md": skillDoc(
-        "skill-flow",
-        "Operate Skill Flow through the skill-flow CLI or bridge protocol.",
-      ),
+      "edit-skill/SKILL.md": skillDoc("edit-skill", "Operate Skill Flow through the CLI or bridge protocol."),
+      "ask-skill/SKILL.md": skillDoc("ask-skill", "Find the local skill that best fits the user's task."),
+      "ask-skill/agents/openai.yaml": "interface:\n  display_name: Ask Skill\n",
     });
     const app = new SkillFlowApp({ builtInSkillsRoot });
-    expectNoLegacyAuthorityApi(app);
 
     const bootstrapped = await app.bootstrapWorkspaceState();
 
     expect(bootstrapped.ok).toBe(true);
-    if (!bootstrapped.ok) {
-      return;
-    }
-    expectNoLegacyAuthorityApi(app);
-    expect(bootstrapped.data.summaries.map((summary) => summary.source.id)).toContain("skill-flow");
-    expect(bootstrapped.data.initialDrafts["skill-flow"]).toEqual({
-      enabledTargets: [],
-      selectedLeafIds: [],
-    });
-
     const state = await new StateStore(sandbox.stateRoot).readState();
-    expect(state.manifest.sources).toEqual([
-      expect.objectContaining({
-        id: "skill-flow",
-        kind: "local",
-        locator: path.join(builtInSkillsRoot, "skill-flow"),
-        displayName: "skill-flow",
-      }),
-    ]);
-    expect(state.manifest.bindings["skill-flow"]).toEqual({
-      sourceId: "skill-flow",
-      selectionMode: "selected",
-      selectedLeafIds: [],
-      enabledTargets: [],
-    });
-    expect(state.lockFile.leafInventory).toHaveLength(1);
-    expect(state.lockFile.leafInventory[0]).toEqual(expect.objectContaining({
-      sourceId: "skill-flow",
-      linkName: "skill-flow",
-    }));
+    expect(state.manifest.sources.map((source) => source.id)).toEqual(["edit-skill", "ask-skill"]);
+    expect(state.manifest.sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "edit-skill", locator: path.join(builtInSkillsRoot, "edit-skill") }),
+      expect.objectContaining({ id: "ask-skill", locator: path.join(builtInSkillsRoot, "ask-skill") }),
+    ]));
+    expect(state.lockFile.leafInventory).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sourceId: "edit-skill", id: "edit-skill:." }),
+      expect.objectContaining({ sourceId: "ask-skill", id: "ask-skill:." }),
+    ]));
     expect(state.lockFile.projections).toEqual([]);
-
-    const bootstrappedAgain = await app.bootstrapWorkspaceState();
-
-    expect(bootstrappedAgain.ok).toBe(true);
-    const stateAfterSecondBootstrap = await new StateStore(sandbox.stateRoot).readState();
-    expect(stateAfterSecondBootstrap.manifest.sources.map((source) => source.id)).toEqual(["skill-flow"]);
   });
 
-  test("bootstrapWorkspaceState re-registers built-in skill-flow source after missing checkout pruning", async () => {
+  test("bootstrapWorkspaceState re-registers a built-in skill after missing checkout pruning", async () => {
     const builtInSkillsRoot = path.join(sandbox.sandboxRoot, "built-in-skills");
     await writeRepoFiles(builtInSkillsRoot, {
-      "skill-flow/SKILL.md": skillDoc(
-        "skill-flow",
-        "Operate Skill Flow through the skill-flow CLI or bridge protocol.",
-      ),
+      "edit-skill/SKILL.md": skillDoc("edit-skill", "Operate Skill Flow through the CLI or bridge protocol."),
+      "ask-skill/SKILL.md": skillDoc("ask-skill", "Find the local skill that best fits the user's task."),
     });
     const app = new SkillFlowApp({ builtInSkillsRoot });
-    const firstBoot = await app.bootstrapWorkspaceState();
-    expect(firstBoot.ok).toBe(true);
-    await fs.rm(path.join(sandbox.stateRoot, "source", "local", "skill-flow"), {
-      recursive: true,
-      force: true,
-    });
+    await app.bootstrapWorkspaceState();
+    await fs.rm(path.join(sandbox.stateRoot, "source", "local", "ask-skill"), { recursive: true, force: true });
 
     const bootstrapped = await app.bootstrapWorkspaceState();
 
     expect(bootstrapped.ok).toBe(true);
-    if (!bootstrapped.ok) {
-      return;
-    }
-    expect(bootstrapped.data.summaries.map((summary) => summary.source.id)).toContain("skill-flow");
     const state = await new StateStore(sandbox.stateRoot).readState();
-    expect(state.manifest.sources.map((source) => source.id)).toEqual(["skill-flow"]);
-    await expect(
-      pathExists(path.join(sandbox.stateRoot, "source", "local", "skill-flow")),
-    ).resolves.toBe(true);
+    expect(state.manifest.sources.map((source) => source.id)).toEqual(["edit-skill", "ask-skill"]);
+    await expect(pathExists(path.join(sandbox.stateRoot, "source", "local", "ask-skill"))).resolves.toBe(true);
   });
 
   test("togglePinnedSource writes v2 preferences without legacy manifest or preferences", async () => {

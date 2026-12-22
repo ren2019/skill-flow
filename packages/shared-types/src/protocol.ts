@@ -2,10 +2,13 @@ export const PROTOCOL_VERSION = "1.0" as const;
 
 export const BRIDGE_COMMAND_NAMES = [
   "bootstrap",
+  "scan-external-candidates",
   "list",
   "inspect-state-migration",
   "migrate-state",
   "inspect",
+  "inspect-router",
+  "inspect-skill-security",
   "inspect-enrichment",
   "search-import-groups",
   "scan-local-import-groups",
@@ -20,6 +23,7 @@ export const BRIDGE_COMMAND_NAMES = [
   "restore-collection-sources",
   "doctor",
   "adopt-external-source",
+  "migrate-external-skill",
   "configure-external-source",
   "external-status",
   "external-update",
@@ -27,9 +31,20 @@ export const BRIDGE_COMMAND_NAMES = [
   "usage-snapshot",
   "add",
   "apply",
+  "check-updates",
   "update",
   "uninstall",
+  "upsert-project",
+  "forget-project",
+  "select-project-scope",
+  "project-scope-status",
+  "sync-project-scope",
+  "set-project-skill-override",
+  "save-skill-document",
   "save-settings",
+  "agent-effective-view",
+  "copy-agent-configuration",
+  "bulk-source-operation",
 ] as const;
 
 const BRIDGE_COMMAND_NAME_SET = new Set<string>(BRIDGE_COMMAND_NAMES);
@@ -60,6 +75,24 @@ export type BridgeResponse = {
   data?: JsonValue;
   warnings: BridgeError[];
   errors: BridgeError[];
+};
+
+/** Opt-in stderr JSON-lines; stdout remains one final BridgeResponse. */
+export const UPDATE_PROGRESS_PREFIX = "SKILL_FLOW_UPDATE_PROGRESS ";
+export type BridgeUpdateProgress = {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  requestId: string;
+  command: "update";
+  sourceId: string;
+  phase: "checking" | "queued" | "updating" | "completed" | "unchanged" | "failed";
+};
+
+export type BridgeUpdateCheckProgress = {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  requestId: string;
+  command: "check-updates";
+  sourceId: string;
+  phase: "checking" | "preparing" | "completed" | "unchanged" | "failed";
 };
 
 export function parseBridgeRequest(input: unknown): BridgeRequest {

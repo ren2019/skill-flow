@@ -17,9 +17,14 @@ import {
   type UsageConfidence,
   type UsageRefreshTrigger,
   type UsageSnapshotFilters,
+  type SourceUpdateProgress,
+  type UpdateResolution,
+  type SkillUpdateAutomationPolicy,
+  type SkillRouterPreferences,
 } from "@skill-flow/domain/types";
 import type {
   SkillFlowApp,
+  MigrateExternalSkillInput,
 } from "@skill-flow/query/runtime";
 
 type BridgeFailure = {
@@ -39,7 +44,10 @@ type BridgeResult<T> = {
   errors: Array<{ code: string; message: string }>;
 };
 
-type BridgeCommandHandler = (app: SkillFlowApp, request: BridgeRequest) => Promise<BridgeResponse>;
+type BridgeCommandHandler = (
+  app: SkillFlowApp, request: BridgeRequest,
+  onUpdateProgress?: (progress: SourceUpdateProgress) => void,
+) => Promise<BridgeResponse>;
 type BridgeCommandHandlerMap = Record<BridgeCommandName, BridgeCommandHandler>;
 type BridgeResultCommand<T> = () => Promise<BridgeResult<T>>;
 type BridgeValueCommand<T> = () => Promise<T>;
@@ -67,6 +75,7 @@ type CollectionBridgeApp = {
 export async function executeBridgeRequest(
   app: SkillFlowApp,
   request: BridgeRequest,
+  onUpdateProgress?: (progress: SourceUpdateProgress) => void,
 ): Promise<BridgeResponse> {
   try {
     const previousCaller = process.env.SKILL_FLOW_CALLER;
@@ -84,7 +93,7 @@ export async function executeBridgeRequest(
           ],
         });
       }
-      return await bridgeCommandHandlers[request.command](app, request);
+      return await bridgeCommandHandlers[request.command](app, request, onUpdateProgress);
     } finally {
       if (previousCaller === undefined) {
         delete process.env.SKILL_FLOW_CALLER;
@@ -111,7 +120,26 @@ export function getBridgeCommandHandlerNames(): BridgeCommandName[] {
 }
 
 const bridgeCommandHandlers = {
-  bootstrap: (app, request) => runBridgeResult(request, () => app.bootstrapWorkspaceState()),
+  bootstrap: async (app, request) => {
+    const payload = expectOptionalObject(request.payload, "bootstrap");
+    const includeExternalCandidates = payload?.includeExternalCandidates === true;
+    const result = await app.bootstrapWorkspaceState();
+    if (!result.ok || includeExternalCandidates) {
+      return runBridgeResult(request, async () => result);
+    }
+    return runBridgeResult(request, async () => ({
+      ...result,
+      data: { ...result.data, externalCandidates: [] },
+    }));
+  },
+  "scan-external-candidates": async (app, request) => {
+    const payload = expectOptionalObject(request.payload, "scan-external-candidates");
+    if (payload?.refresh !== undefined) expectBoolean(payload.refresh, "refresh", "scan-external-candidates");
+    // Bridge Protocol 1.0 keeps `refresh` in the request shape. The runtime performs a
+    // fresh scan on every call and has no persisted candidate cache, so validating the
+    // field preserves compatibility without introducing a second code path.
+    return runBridgeResult(request, () => app.scanExternalCandidates());
+  },
   list: (app, request) => runBridgeResult(request, () => app.listWorkflows()),
   "inspect-state-migration": (app, request) => runBridgeValue(request, () => app.inspectStateMigration()),
   "migrate-state": async (app, request) => {
@@ -137,6 +165,22 @@ const bridgeCommandHandlers = {
     const scope = expectProjectScope(payload.scope);
     return runBridgeResult(request, () => app.inspectSource(sourceId, scope));
   },
+  "inspect-router": async (app, request) => {
+    const payload = expectOptionalObject(request.payload, "inspect-router");
+    const target = payload ? expectOptionalString(payload.target, "target", "inspect-router") : undefined;
+    const sourceId = payload ? expectOptionalString(payload.sourceId, "sourceId", "inspect-router") : undefined;
+    return runBridgeResult(request, () => app.inspectRouter({
+      ...(target !== undefined ? { target } : {}),
+      ...(sourceId !== undefined ? { sourceId } : {}),
+    }));
+  },
+  "inspect-skill-security": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "inspect-skill-security");
+    const sourceId = expectString(payload.sourceId, "sourceId", "inspect-skill-security");
+    const leafId = expectString(payload.leafId, "leafId", "inspect-skill-security");
+    const refresh = expectOptionalBoolean(payload.refresh, "refresh", "inspect-skill-security") ?? false;
+    return runBridgeResult(request, () => app.inspectSkillSecurity(sourceId, leafId, refresh));
+  },
   "inspect-enrichment": async (app, request) => {
     const payload = expectObjectPayload(request.payload, "inspect-enrichment");
     const sourceId = expectString(payload.sourceId, "sourceId", "inspect-enrichment");
@@ -150,7 +194,12 @@ const bridgeCommandHandlers = {
   "scan-local-import-groups": async (app, request) => {
     const payload = expectOptionalObject(request.payload, "scan-local-import-groups");
     const localPath = payload ? expectOptionalString(payload.path, "path", "scan-local-import-groups") : undefined;
-    return runBridgeResult(request, () => app.scanLocalImportGroups(localPath));
+    const includeSecurityScan = payload
+      ? expectOptionalBoolean(payload.includeSecurityScan, "includeSecurityScan", "scan-local-import-groups")
+      : undefined;
+    return runBridgeResult(request, () => includeSecurityScan === undefined
+      ? app.scanLocalImportGroups(localPath)
+      : app.scanLocalImportGroups(localPath, includeSecurityScan));
   },
   "prepare-import-source": async (app, request) => {
     const payload = expectObjectPayload(request.payload, "prepare-import-source");
@@ -160,19 +209,38 @@ const bridgeCommandHandlers = {
   "preview-import-source": async (app, request) => {
     const payload = expectObjectPayload(request.payload, "preview-import-source");
     const locator = expectString(payload.locator, "locator", "preview-import-source");
-    return runBridgeResult(request, () => app.previewImportSource(locator));
+    const includeSecurityScan = expectOptionalBoolean(payload.includeSecurityScan, "includeSecurityScan", "preview-import-source");
+    return runBridgeResult(request, () => includeSecurityScan === undefined
+      ? app.previewImportSource(locator)
+      : app.previewImportSource(locator, includeSecurityScan));
   },
   "commit-import-source": async (app, request) => {
     const payload = expectObjectPayload(request.payload, "commit-import-source");
     const preparationId = expectString(payload.preparationId, "preparationId", "commit-import-source");
     const draft = expectOptionalImportDraft(payload.draft);
-    return runBridgeMutationWithWorkspace(app, request, () => app.commitPreparedImportSource(preparationId, draft));
+    const scope = expectProjectScope(payload.scope);
+    const acknowledgeSecurityWarnings = expectOptionalBoolean(
+      payload.acknowledgeSecurityWarnings,
+      "acknowledgeSecurityWarnings",
+      "commit-import-source",
+    ) ?? false;
+    return runBridgeMutationWithWorkspace(app, request, () => acknowledgeSecurityWarnings === undefined
+      ? app.commitPreparedImportSource(preparationId, draft, scope)
+      : app.commitPreparedImportSource(preparationId, draft, scope, acknowledgeSecurityWarnings));
   },
   "import-source": async (app, request) => {
     const payload = expectObjectPayload(request.payload, "import-source");
     const locator = expectString(payload.locator, "locator", "import-source");
     const draft = expectOptionalImportDraft(payload.draft);
-    return runBridgeMutationWithWorkspace(app, request, () => app.importSource(locator, draft));
+    const scope = expectProjectScope(payload.scope);
+    const acknowledgeSecurityWarnings = expectOptionalBoolean(
+      payload.acknowledgeSecurityWarnings,
+      "acknowledgeSecurityWarnings",
+      "import-source",
+    ) ?? false;
+    return runBridgeMutationWithWorkspace(app, request, () => acknowledgeSecurityWarnings === undefined
+      ? app.importSource(locator, draft, scope)
+      : app.importSource(locator, draft, scope, acknowledgeSecurityWarnings));
   },
   "toggle-pin": async (app, request) => {
     const payload = expectObjectPayload(request.payload, "toggle-pin");
@@ -224,7 +292,17 @@ const bridgeCommandHandlers = {
       app as SkillFlowApp & CollectionBridgeApp
     ).restoreCollectionSources(collectionId));
   },
-  doctor: (app, request) => runBridgeResult(request, () => app.doctor()),
+  doctor: (app, request) => {
+    const payload = request.payload === undefined ? {} : expectObjectPayload(request.payload, "doctor");
+    const projectPath = expectOptionalString(payload.projectPath, "projectPath", "doctor");
+    const includeProjectScope = expectOptionalBoolean(payload.includeProjectScope, "includeProjectScope", "doctor");
+    return runBridgeResult(request, () => projectPath === undefined && includeProjectScope === undefined
+      ? app.doctor()
+      : app.doctor({
+        ...(projectPath === undefined ? {} : { projectPath }),
+        ...(includeProjectScope === undefined ? {} : { includeProjectScope }),
+      }));
+  },
   "adopt-external-source": async (app, request) => {
     const payload = expectObjectPayload(request.payload, "adopt-external-source");
     const paths = parseRequiredStringArray(payload.paths, "adopt-external-source.paths");
@@ -232,6 +310,20 @@ const bridgeCommandHandlers = {
     return runBridgeResult(request, () => app.adoptExternalSource(paths, {
       ...(displayName !== undefined ? { displayName } : {}),
     }));
+  },
+  "migrate-external-skill": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "migrate-external-skill");
+    const targetIds = parseRequiredStringArray(payload.targetIds, "migrate-external-skill.targetIds");
+    const strategyByTarget = parseOptionalStrategyByTarget(payload.strategyByTarget, "migrate-external-skill.strategyByTarget");
+    const input: MigrateExternalSkillInput = {
+      candidateId: expectString(payload.candidateId, "candidateId", "migrate-external-skill"),
+      destination: expectString(payload.destination, "destination", "migrate-external-skill") as "managed-source",
+      targetIds,
+      ...(strategyByTarget ? { strategyByTarget } : {}),
+      expectedContentHash: expectString(payload.expectedContentHash, "expectedContentHash", "migrate-external-skill"),
+    };
+    if (input.destination !== "managed-source") throw new Error("Field 'destination' must be 'managed-source'.");
+    return runBridgeMutationWithWorkspace(app, request, () => app.migrateExternalSkill(input));
   },
   "configure-external-source": async (app, request) => {
     const payload = expectObjectPayload(request.payload, "configure-external-source");
@@ -292,26 +384,190 @@ const bridgeCommandHandlers = {
     const sourceId = expectString(payload.sourceId, "sourceId", "apply");
     const draft = expectDraftBinding(payload.draft);
     const scope = expectProjectScope(payload.scope);
-    return runBridgeResult(request, () => app.applyDraft(sourceId, draft, scope));
+    const syncProjectScope = expectOptionalBoolean(payload.syncProjectScope, "syncProjectScope", "apply");
+    return runBridgeResult(request, () => syncProjectScope === undefined
+      ? app.applyDraft(sourceId, draft, scope)
+      : app.applyDraft(sourceId, draft, scope, { syncProjectScope }));
   },
-  update: async (app, request) => {
+  update: async (app, request, onUpdateProgress) => {
     const payload = expectOptionalObject(request.payload, "update");
     const sourceIds = parseOptionalStringArray(payload?.sourceIds, "update.sourceIds");
-    return runBridgeMutationWithWorkspace(app, request, () => app.updateSources(sourceIds));
+    const mode = parseOptionalUpdateMode(payload?.mode, "update.mode");
+    const archive = parseOptionalArchiveMode(payload?.archive, "update.archive");
+    const resolutions = parseOptionalUpdateResolutions(payload?.resolutions, "update.resolutions");
+    const checkToken = expectOptionalString(payload?.checkToken, "checkToken", "update");
+    // `checkToken` is part of the Bridge Protocol 1.0 request shape. updateSources always
+    // re-runs its own update check under the mutation lock, so the token is forwarded for
+    // caller compatibility and deliberately does not bypass that consistency check.
+    return runBridgeMutationWithWorkspace(app, request, () => app.updateSources(sourceIds, onUpdateProgress, {
+      ...(mode ? { mode } : {}),
+      ...(archive ? { archive } : {}),
+      ...(resolutions ? { resolutions } : {}),
+      ...(checkToken ? { checkToken } : {}),
+    }));
+  },
+  "check-updates": async (app, request) => {
+    const payload = expectOptionalObject(request.payload, "check-updates");
+    const sourceIds = parseOptionalStringArray(payload?.sourceIds, "check-updates.sourceIds");
+    const projectIds = parseOptionalStringArray(payload?.projectIds, "check-updates.projectIds");
+    const includeExternal = expectOptionalBoolean(payload?.includeExternal, "includeExternal", "check-updates");
+    const forceScan = expectOptionalBoolean(payload?.forceScan, "forceScan", "check-updates");
+    return runBridgeResult(request, () => app.checkUpdates({
+      ...(sourceIds ? { sourceIds } : {}),
+      ...(projectIds ? { projectIds } : {}),
+      ...(includeExternal !== undefined ? { includeExternal } : {}),
+      ...(forceScan !== undefined ? { forceScan } : {}),
+    }));
   },
   uninstall: async (app, request) => {
     const payload = expectObjectPayload(request.payload, "uninstall");
     const sourceIds = parseRequiredStringArray(payload.sourceIds, "uninstall.sourceIds");
     return runBridgeResult(request, () => app.uninstall(sourceIds), { includeSuccessWarnings: false });
   },
+  "upsert-project": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "upsert-project");
+    const projectPath = expectString(payload.projectPath, "projectPath", "upsert-project");
+    const projectId = expectOptionalString(payload.projectId, "projectId", "upsert-project");
+    const title = expectOptionalString(payload.title, "title", "upsert-project");
+    return runBridgeMutationWithWorkspace(app, request, () => app.upsertProject({
+      projectPath,
+      ...(projectId !== undefined ? { projectId } : {}),
+      ...(title !== undefined ? { title } : {}),
+    }));
+  },
+  "forget-project": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "forget-project");
+    const projectId = expectString(payload.projectId, "projectId", "forget-project");
+    return runBridgeResult(request, () => app.forgetProject(projectId));
+  },
+  "select-project-scope": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "select-project-scope");
+    const scope = expectProjectScope(payload.scope);
+    return runBridgeResult(request, () => app.selectProjectScope(scope));
+  },
+  "project-scope-status": async (app, request) => {
+    const payload = request.payload === undefined ? {} : expectObjectPayload(request.payload, "project-scope-status");
+    const projectId = expectOptionalString(payload.projectId, "projectId", "project-scope-status");
+    const projectPath = expectOptionalString(payload.projectPath, "projectPath", "project-scope-status");
+    const includeWorktrees = expectOptionalBoolean(payload.includeWorktrees, "includeWorktrees", "project-scope-status");
+    return runBridgeResult(request, () => app.projectScopeStatus({
+      ...(projectId !== undefined ? { projectId } : {}),
+      ...(projectPath !== undefined ? { projectPath } : {}),
+      ...(includeWorktrees !== undefined ? { includeWorktrees } : {}),
+    }));
+  },
+  "sync-project-scope": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "sync-project-scope");
+    const projectId = expectString(payload.projectId, "projectId", "sync-project-scope");
+    const mode = payload.mode === undefined ? undefined : expectProjectScopeSyncMode(payload.mode);
+    const includeWorktrees = expectOptionalBoolean(payload.includeWorktrees, "includeWorktrees", "sync-project-scope");
+    const expectedPolicyUpdatedAt = expectOptionalString(payload.expectedPolicyUpdatedAt, "expectedPolicyUpdatedAt", "sync-project-scope");
+    return runBridgeResult(request, () => app.syncProjectScope({
+      projectId,
+      ...(mode !== undefined ? { mode } : {}),
+      ...(includeWorktrees !== undefined ? { includeWorktrees } : {}),
+      ...(expectedPolicyUpdatedAt !== undefined ? { expectedPolicyUpdatedAt } : {}),
+    }));
+  },
+  "set-project-skill-override": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "set-project-skill-override");
+    const projectId = expectString(payload.projectId, "projectId", "set-project-skill-override");
+    const target = expectString(payload.target, "target", "set-project-skill-override");
+    if (target !== "claude-code") throw new Error("Field 'target' must be 'claude-code'.");
+    const entries = parseProjectSkillOverrideEntries(payload.entries);
+    const expectedPolicyUpdatedAt = expectOptionalString(payload.expectedPolicyUpdatedAt, "expectedPolicyUpdatedAt", "set-project-skill-override");
+    return runBridgeResult(request, () => app.setProjectSkillOverride({
+      projectId,
+      target,
+      entries,
+      ...(expectedPolicyUpdatedAt !== undefined ? { expectedPolicyUpdatedAt } : {}),
+    }));
+  },
+  "save-skill-document": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "save-skill-document");
+    const sourceId = expectString(payload.sourceId, "sourceId", "save-skill-document");
+    const leafId = expectString(payload.leafId, "leafId", "save-skill-document");
+    const relativePath = expectString(payload.relativePath, "relativePath", "save-skill-document");
+    const openedContentHash = expectString(payload.openedContentHash, "openedContentHash", "save-skill-document");
+    const content = expectString(payload.content, "content", "save-skill-document");
+    return runBridgeMutationWithWorkspace(app, request, () => app.saveSkillDocument({
+      sourceId,
+      leafId,
+      relativePath,
+      openedContentHash,
+      content,
+    }));
+  },
   "save-settings": async (app, request) => {
     const payload = expectObjectPayload(request.payload, "save-settings");
-    const customTargets = expectCustomTargets(payload.customTargets);
+    const customTargets = payload.customTargets === undefined ? undefined : expectCustomTargets(payload.customTargets);
     const agentDisplayOrder = parseOptionalStringArray(
       payload.agentDisplayOrder,
       "save-settings.agentDisplayOrder",
-    ) ?? [];
-    return runBridgeResult(request, () => app.saveSettings({ customTargets, agentDisplayOrder }));
+    );
+    const skillUpdateAutomation = parseOptionalSkillUpdateAutomation(
+      payload.skillUpdateAutomation,
+      "save-settings.skillUpdateAutomation",
+    );
+    const skillRouter = parseOptionalSkillRouterPreferences(payload.skillRouter, "save-settings.skillRouter");
+    const targetStrategyOverrides = parseOptionalTargetStrategyOverrides(
+      payload.targetStrategyOverrides,
+      "save-settings.targetStrategyOverrides",
+    );
+    return runBridgeResult(request, () => app.saveSettings({
+      ...(customTargets ? { customTargets } : {}),
+      ...(agentDisplayOrder ? { agentDisplayOrder } : {}),
+      ...(skillUpdateAutomation ? { skillUpdateAutomation } : {}),
+      ...(skillRouter ? { skillRouter } : {}),
+      ...(targetStrategyOverrides ? { targetStrategyOverrides } : {}),
+    }));
+  },
+  "agent-effective-view": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "agent-effective-view");
+    const agentId = expectString(payload.agentId, "agentId", "agent-effective-view");
+    const scope = expectProjectScope(payload.scope);
+    const sourceIds = parseOptionalStringArray(payload.sourceIds, "agent-effective-view.sourceIds");
+    return runBridgeResult(request, () => app.getAgentEffectiveView({
+      agentId,
+      scope,
+      ...(sourceIds ? { sourceIds } : {}),
+    }));
+  },
+  "copy-agent-configuration": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "copy-agent-configuration");
+    const fromAgentId = expectString(payload.fromAgentId, "fromAgentId", "copy-agent-configuration");
+    const toAgentId = expectString(payload.toAgentId, "toAgentId", "copy-agent-configuration");
+    const scope = expectProjectScope(payload.scope);
+    const sourceIds = parseOptionalStringArray(payload.sourceIds, "copy-agent-configuration.sourceIds");
+    const conflictPolicy = payload.conflictPolicy;
+    if (conflictPolicy !== "replace-target-agent" && conflictPolicy !== "only-fill-empty") {
+      throw new Error("Field 'conflictPolicy' must be 'replace-target-agent' or 'only-fill-empty'.");
+    }
+    return runBridgeResult(request, () => app.copyAgentConfiguration({
+      fromAgentId,
+      toAgentId,
+      scope,
+      conflictPolicy,
+      ...(sourceIds ? { sourceIds } : {}),
+    }));
+  },
+  "bulk-source-operation": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "bulk-source-operation");
+    const operation = payload.operation;
+    if (operation !== "set-targets" && operation !== "add-tags" && operation !== "update" && operation !== "uninstall") {
+      throw new Error("Field 'operation' must be 'set-targets', 'add-tags', 'update', or 'uninstall'.");
+    }
+    const sourceIds = parseRequiredStringArray(payload.sourceIds, "bulk-source-operation.sourceIds");
+    const targetIds = parseOptionalStringArray(payload.targetIds, "bulk-source-operation.targetIds");
+    const tagIds = parseOptionalStringArray(payload.tagIds, "bulk-source-operation.tagIds");
+    const scope = payload.scope === undefined ? undefined : expectProjectScope(payload.scope);
+    return runBridgeMutationWithWorkspace(app, request, () => app.bulkSourceOperation({
+      operation,
+      sourceIds,
+      ...(targetIds ? { targetIds } : {}),
+      ...(tagIds ? { tagIds } : {}),
+      ...(scope ? { scope } : {}),
+    }));
   },
 } satisfies BridgeCommandHandlerMap;
 
@@ -428,6 +684,13 @@ function expectString(value: JsonValue | undefined, field: string, command: stri
   return value;
 }
 
+function expectInteger(value: JsonValue | undefined, field: string, command: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`Bridge command '${command}' requires integer field '${field}'.`);
+  }
+  return value;
+}
+
 function expectPossiblyEmptyString(value: JsonValue | undefined, field: string, command: string): string {
   if (typeof value !== "string") {
     throw new Error(`Bridge command '${command}' requires string field '${field}'.`);
@@ -463,6 +726,40 @@ function expectOptionalBoolean(
   return value;
 }
 
+function expectBoolean(value: JsonValue | undefined, field: string, command: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new Error(`Bridge command '${command}' requires boolean field '${field}'.`);
+  }
+  return value;
+}
+
+function expectProjectScopeSyncMode(value: JsonValue): "check" | "apply" | "cleanup" {
+  if (value !== "check" && value !== "apply" && value !== "cleanup") {
+    throw new Error("Field 'mode' must be 'check', 'apply', or 'cleanup'.");
+  }
+  return value;
+}
+
+function parseProjectSkillOverrideEntries(value: JsonValue | undefined): Array<{
+  sourceId: string;
+  leafId: string;
+  skillName: string;
+  state: "off" | "inherit";
+}> {
+  if (!Array.isArray(value)) throw new Error("Field 'entries' must be an array.");
+  return value.map((entry, index) => {
+    if (!isJsonObject(entry)) throw new Error(`Field 'entries[${index}]' must be an object.`);
+    const state = entry.state;
+    if (state !== "off" && state !== "inherit") throw new Error(`Field 'entries[${index}].state' must be 'off' or 'inherit'.`);
+    return {
+      sourceId: expectString(entry.sourceId, `entries[${index}].sourceId`, "set-project-skill-override"),
+      leafId: expectString(entry.leafId, `entries[${index}].leafId`, "set-project-skill-override"),
+      skillName: expectString(entry.skillName, `entries[${index}].skillName`, "set-project-skill-override"),
+      state,
+    };
+  });
+}
+
 function expectMigrationTarget(value: JsonValue | undefined): 2 {
   if (value !== 2) {
     throw new Error("Bridge command 'migrate-state' requires numeric field 'to' to be 2.");
@@ -486,6 +783,42 @@ function parseOptionalStringArray(value: JsonValue | undefined, field: string): 
     throw new Error(`Field '${field}' must be a string array.`);
   }
   return value as string[];
+}
+
+function parseOptionalStrategyByTarget(
+  value: JsonValue | undefined,
+  field: string,
+): Partial<Record<string, "symlink" | "copy">> | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw new Error(`Field '${field}' must be an object.`);
+  const parsed: Partial<Record<string, "symlink" | "copy">> = {};
+  for (const [target, strategy] of Object.entries(value)) {
+    if (strategy !== "symlink" && strategy !== "copy") {
+      throw new Error(`Field '${field}.${target}' must be 'symlink' or 'copy'.`);
+    }
+    parsed[target] = strategy;
+  }
+  return parsed;
+}
+
+function parseOptionalTargetStrategyOverrides(
+  value: JsonValue | undefined,
+  field: string,
+): Record<string, { strategy: "symlink" | "copy"; updatedAt: string; reason: "user" }> | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw new Error(`Field '${field}' must be an object.`);
+  const parsed: Record<string, { strategy: "symlink" | "copy"; updatedAt: string; reason: "user" }> = {};
+  for (const [target, entry] of Object.entries(value)) {
+    if (!isJsonObject(entry)) throw new Error(`Field '${field}.${target}' must be an object.`);
+    const strategy = entry.strategy;
+    if (strategy !== "symlink" && strategy !== "copy") throw new Error(`Field '${field}.${target}.strategy' must be 'symlink' or 'copy'.`);
+    parsed[target] = {
+      strategy,
+      updatedAt: expectString(entry.updatedAt, `${field}.${target}.updatedAt`, "save-settings"),
+      reason: "user",
+    };
+  }
+  return parsed;
 }
 
 function parseExternalCommandSteps(value: JsonValue | undefined, field: string) {
@@ -548,9 +881,63 @@ function expectDraftBinding(value: JsonValue | undefined): DraftBinding {
     throw new Error("Field 'draft.selectedLeafIds' must be a string array.");
   }
   const enabledTargets = parseOptionalStringArray(value.enabledTargets, "draft.enabledTargets") ?? [];
+  const directLeafIdsByTarget = parseOptionalStringArrayMap(
+    value.directLeafIdsByTarget,
+    "draft.directLeafIdsByTarget",
+  );
+  const expectedUpdatedAt = value.expectedUpdatedAt === undefined
+    ? undefined
+    : expectString(value.expectedUpdatedAt, "draft.expectedUpdatedAt", "apply");
   return {
     selectedLeafIds,
     enabledTargets: enabledTargets as DraftBinding["enabledTargets"],
+    ...(directLeafIdsByTarget ? { directLeafIdsByTarget } : {}),
+    ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
+  };
+}
+
+function parseOptionalStringArrayMap(
+  value: JsonValue | undefined,
+  field: string,
+): Record<string, string[]> | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw new Error(`Field '${field}' must be an object.`);
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+    const values = parseOptionalStringArray(item, `${field}.${key}`);
+    if (!values) throw new Error(`Field '${field}.${key}' must be a string array.`);
+    return [key, values];
+  }));
+}
+
+function parseOptionalSkillRouterPreferences(
+  value: JsonValue | undefined,
+  field: string,
+): Partial<SkillRouterPreferences> | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw new Error(`Field '${field}' must be an object.`);
+  const enabled = value.enabled === undefined ? undefined : expectBoolean(value.enabled, `${field}.enabled`, "save-settings");
+  const name = value.name === undefined ? undefined : expectString(value.name, `${field}.name`, "save-settings");
+  const defaultTokenBudget = value.defaultTokenBudget === undefined
+    ? undefined
+    : expectInteger(value.defaultTokenBudget, `${field}.defaultTokenBudget`, "save-settings");
+  let targets: SkillRouterPreferences["targets"] | undefined;
+  if (value.targets !== undefined) {
+    if (!isJsonObject(value.targets)) throw new Error(`Field '${field}.targets' must be an object.`);
+    targets = Object.fromEntries(Object.entries(value.targets).map(([target, item]) => {
+      if (!isJsonObject(item)) throw new Error(`Field '${field}.targets.${target}' must be an object.`);
+      const targetEnabled = item.enabled === undefined ? undefined : expectBoolean(item.enabled, `${field}.targets.${target}.enabled`, "save-settings");
+      const tokenBudget = item.tokenBudget === undefined ? undefined : expectInteger(item.tokenBudget, `${field}.targets.${target}.tokenBudget`, "save-settings");
+      return [target, {
+        ...(targetEnabled === undefined ? {} : { enabled: targetEnabled }),
+        ...(tokenBudget === undefined ? {} : { tokenBudget }),
+      }];
+    }));
+  }
+  return {
+    ...(enabled === undefined ? {} : { enabled }),
+    ...(name === undefined ? {} : { name }),
+    ...(defaultTokenBudget === undefined ? {} : { defaultTokenBudget }),
+    ...(targets === undefined ? {} : { targets }),
   };
 }
 
@@ -637,6 +1024,61 @@ function expectCustomTargets(value: JsonValue | undefined) {
       updatedAt: expectString(entry.updatedAt, `customTargets[${index}].updatedAt`, "save-settings"),
     };
   });
+}
+
+function parseOptionalUpdateMode(value: JsonValue | undefined, field: string): "apply" | "apply-safe" | undefined {
+  if (value === undefined) return undefined;
+  if (value === "apply" || value === "apply-safe") return value;
+  throw new Error(`Field '${field}' must be 'apply' or 'apply-safe'.`);
+}
+
+function parseOptionalArchiveMode(value: JsonValue | undefined, field: string): "required" | "best-effort" | undefined {
+  if (value === undefined) return undefined;
+  if (value === "required" || value === "best-effort") return value;
+  throw new Error(`Field '${field}' must be 'required' or 'best-effort'.`);
+}
+
+function parseOptionalUpdateResolutions(value: JsonValue | undefined, field: string): UpdateResolution[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new Error(`Field '${field}' must be an array.`);
+  return value.map((entry, index) => {
+    if (!isJsonObject(entry)) throw new Error(`Field '${field}[${index}]' must be an object.`);
+    const action = entry.action;
+    if (action !== "use-upstream" && action !== "keep-local" && action !== "defer") {
+      throw new Error(`Field '${field}[${index}].action' is invalid.`);
+    }
+    return {
+      sourceId: expectString(entry.sourceId, `${field}[${index}].sourceId`, "update"),
+      leafId: expectString(entry.leafId, `${field}[${index}].leafId`, "update"),
+      action,
+    } as UpdateResolution;
+  });
+}
+
+function parseOptionalSkillUpdateAutomation(
+  value: JsonValue | undefined,
+  field: string,
+): SkillUpdateAutomationPolicy | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw new Error(`Field '${field}' must be an object.`);
+  const mode = value.mode;
+  if (mode !== "check-only" && mode !== "safe-auto-update") {
+    throw new Error(`Field '${field}.mode' is invalid.`);
+  }
+  const intervalMinutes = value.intervalMinutes;
+  if (typeof intervalMinutes !== "number" || !Number.isInteger(intervalMinutes) || ![15, 30, 60, 180].includes(intervalMinutes)) {
+    throw new Error(`Field '${field}.intervalMinutes' must be one of 15, 30, 60, or 180.`);
+  }
+  return {
+    enabled: expectBoolean(value.enabled, `${field}.enabled`, "save-settings"),
+    mode,
+    intervalMinutes,
+    updateRemovedSkills: expectBoolean(value.updateRemovedSkills, `${field}.updateRemovedSkills`, "save-settings"),
+    updateChangedHere: expectBoolean(value.updateChangedHere, `${field}.updateChangedHere`, "save-settings"),
+    ...(value.lastScheduledCheckAt !== undefined
+      ? { lastScheduledCheckAt: expectString(value.lastScheduledCheckAt, `${field}.lastScheduledCheckAt`, "save-settings") }
+      : {}),
+  };
 }
 
 function expectProjectScope(value: JsonValue | undefined): ProjectScope {
@@ -790,13 +1232,30 @@ function expectOptionalSafeInteger(value: JsonValue | undefined, field: string):
 }
 
 function sanitizeForJson<T>(value: T): JsonValue {
-  return JSON.parse(JSON.stringify(value)) as JsonValue;
+  return stripUndefinedForJson(value);
 }
 
-export function buildBridgeParseFailure(command: string, failure: BridgeFailure): BridgeResponse {
-  return buildBridgeResponse({
-    command: command as BridgeRequest["command"],
-    ok: false,
-    errors: [failure],
-  });
+function stripUndefinedForJson(value: unknown): JsonValue {
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : stripUndefinedForJson(item)));
+  }
+  if (typeof value === "object") {
+    if (value instanceof Date) {
+      return value.toISOString();
+    }
+    const out: { [key: string]: JsonValue } = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedForJson(v);
+      }
+    }
+    return out;
+  }
+  return null;
 }

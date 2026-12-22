@@ -6,7 +6,7 @@ Turn scattered AI agent skills into organized workflows.
 
 [中文](./README.zh.md) · [日本語](./README.ja.md)
 
-[![Node.js Version](https://img.shields.io/badge/node-%3E%3D20-43853d?style=flat-square)](https://nodejs.org)
+[![Node.js Version](https://img.shields.io/badge/node-%3E%3D22-43853d?style=flat-square)](https://nodejs.org)
 [![npm Version](https://img.shields.io/npm/v/skill-flow?style=flat-square)](https://www.npmjs.com/package/skill-flow)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg?style=flat-square)](./LICENSE)
 
@@ -72,6 +72,8 @@ Or run without a global install:
 npx skill-flow --help
 ```
 
+The interactive CLI uses Ink 8 and requires Node.js 22 or newer.
+
 ### Desktop prerequisites
 
 Skill Flow Desktop release builds include a bundled native Node.js/npm/npx toolchain for the desktop helper and skills.sh imports, so double-click launch does not depend on shell-managed Node paths from tools like `asdf` or `nvm`.
@@ -86,8 +88,9 @@ Development builds and damaged release bundles can still fall back to system Nod
 # Add a source
 skill-flow add garrytan/gstack
 
-# Review installed workflow groups
+# Review installed workflow groups and their IDs
 skill-flow list
+skill-flow list --ids
 
 # Migrate or mirror a known source set
 skill-flow import-manifest skill-group-install-manifest.json --dry-run
@@ -107,7 +110,33 @@ skill-flow update --all
 
 # Diagnose drift or broken projections
 skill-flow doctor
+
+# Read, preview, set, or clear local private notes by source ID (shared with desktop.json)
+skill-flow note get garrytan-gstack --json
+skill-flow note set garrytan-gstack --text "Upstream direct subscription" --expected-revision absent --dry-run --json
+skill-flow note set garrytan-gstack --text "Upstream direct subscription" --expected-revision absent --json
+skill-flow note clear garrytan-gstack --expected-revision <rev> --json
 ```
+
+### First-use model
+
+The commands have separate jobs:
+
+- `add` installs or registers a new source and lets you choose its skills and targets.
+- `list` shows registered workflow groups and the stable IDs used by management commands.
+- `config` configures an existing group; it is not the installation command.
+- `find` helps locate installable skills and sources.
+
+If `skill-flow config` opens with no groups, run `skill-flow add <source>` first.
+
+The terminology is intentionally layered:
+
+- A **source locator** is the address you provide, such as `mattpocock/skills`.
+- A **source ID** is the stable identifier used in commands after registration.
+- A **display name** is the human-readable label shown in lists and configuration.
+- A **skill group** is the selectable and deployable set of skills presented as one unit.
+
+When a command asks for a `sourceId`, use the ID shown by `skill-flow list --ids`.
 
 ### Machine bridge
 
@@ -193,7 +222,7 @@ Target paths can be overridden with `SKILL_FLOW_TARGET_*` environment variables.
 | `only <sourceIds...> --targets <ids> --all-skills` | Keep only selected groups ON; `--all-skills` fills empty selections first |
 | `import-manifest <file>` | Batch import source manifests; JSON entries with `targets` require `skills: "all"` |
 | `find <query>` / `search <query>` | Search installed skills, built-in Git catalogs, and skills.sh |
-| `config` | Open the interactive configuration UI |
+| `config` | Configure skills and targets for registered groups; it does not install a new source |
 | `update [sourceId] --all` | Refresh one source or all registered sources |
 | `adopt <paths...> --name <name>` | Catalogue existing skills owned by another installer without copying or deploying them |
 | `external status [sourceId]` | Refresh an external source and compare configured versions |

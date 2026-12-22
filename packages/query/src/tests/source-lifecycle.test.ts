@@ -55,6 +55,26 @@ describe.sequential("source lifecycle", () => {
     if (!applied.ok) expect(applied.errors[0]?.code).toBe("SOURCE_EXTERNAL");
   });
 
+  test("untracking an external source preserves the installed files even with a stale projection", async () => {
+    const root = process.env.SKILL_FLOW_TARGET_CODEX!;
+    const target = path.join(root, "agent-reach");
+    const content = skillDoc("agent-reach", "Installed by an external program.");
+    await writeRepoFiles(target, { "SKILL.md": content });
+    const app = new SkillFlowApp();
+    const adopted = await app.adoptExternalSource([target], { displayName: "Agent Reach" });
+    if (!adopted.ok) throw new Error("Adoption failed");
+    const sourceId = adopted.data.manifest.id;
+    const state = await view(app);
+    state.lockFile.projections.push({
+      target: "codex", sourceId, leafId: adopted.data.lock.leafIds[0]!, targetPath: target,
+      targetRootPath: root, strategy: "copy", contentHash: "stale", status: "active", updatedAt: new Date().toISOString(),
+    });
+    await v2(app).writeState(state);
+    expect((await app.uninstall([sourceId])).ok).toBe(true);
+    expect((await view(app)).lockFile.sources[sourceId]).toBeUndefined();
+    expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe(content);
+  });
+
   test("refreshes external inventory and rejects duplicate observed paths", async () => {
     const externalPath = path.join(sandbox.sandboxRoot, "external-refresh");
     await writeRepoFiles(externalPath, {
@@ -1101,6 +1121,92 @@ describe.sequential("source lifecycle", () => {
       "clawhub",
     ]);
   }, 10000);
+
+  test("find scopes remote built-in results before limiting and preserves import selection", async () => {
+    vi.spyOn(clawhubUtils, "searchClawHubSkills").mockResolvedValueOnce([]);
+    vi.spyOn(builtinGitSources, "getBuiltinGitSources").mockReturnValue([
+      { locator: "https://github.com/example/catalog.git", branch: "main", path: "skills" },
+    ]);
+    vi.spyOn(githubCatalog, "fetchGitHubSkillPaths").mockResolvedValueOnce([
+      ...Array.from({ length: 6 }, (_, index) => `packages/review-${index}/SKILL.md`),
+      "skills-extra/review/SKILL.md",
+      "skills/review/SKILL.md",
+    ]);
+    const repoPath = await createRepo(sandbox.sandboxRoot, {
+      "skills/review/SKILL.md": skillDoc("review", "Review code."),
+      "skills/other/SKILL.md": skillDoc("other", "Another skill."),
+      "packages/review/SKILL.md": skillDoc("review", "Packaged copy."),
+    });
+    const app = new SkillFlowApp();
+
+    const result = await app.findSkills("review");
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data.candidates).toHaveLength(1);
+    const candidate = result.data.candidates[0]!;
+    expect(candidate.relativePath).toBe("skills/review");
+    expect(buildFindCommand(candidate)).toBe(
+      "skill-flow add https://github.com/example/catalog.git --path skills/review",
+    );
+    const prepared = await app.prepareAddSource(repoPath, { path: candidate.relativePath });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) return;
+    expect(prepared.data.draft.selectedLeafIds).toEqual([
+      `${prepared.data.sourceId}:skills/review`,
+    ]);
+  });
+
+  test("find scopes checked-out built-in results to the configured path", async () => {
+    vi.spyOn(clawhubUtils, "searchClawHubSkills").mockResolvedValueOnce([]);
+    const locator = "https://github.com/example/catalog.git";
+    vi.spyOn(builtinGitSources, "getBuiltinGitSources").mockReturnValue([
+      { locator, branch: "main", path: "./skills/" },
+    ]);
+    const remotePaths = vi.spyOn(githubCatalog, "fetchGitHubSkillPaths");
+    const app = new SkillFlowApp();
+    await writeRepoFiles(app.store.getCatalogCheckoutPath(deriveSourceId(locator)), {
+      "skills/review/SKILL.md": skillDoc("review", "Review code."),
+      "skills-extra/SKILL.md": skillDoc("skills-extra", "Review outside the root."),
+      "outside-review/SKILL.md": skillDoc("outside-review", "Another root."),
+    });
+
+    const result = await app.findSkills("");
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data.candidates.map((candidate) => candidate.relativePath)).toEqual([
+      "skills/review",
+    ]);
+    expect(remotePaths).not.toHaveBeenCalled();
+  });
+
+  test("limits checked-out built-in results after scoping", async () => {
+    vi.spyOn(clawhubUtils, "searchClawHubSkills").mockResolvedValueOnce([]);
+    const locator = "https://github.com/example/catalog.git";
+    vi.spyOn(builtinGitSources, "getBuiltinGitSources").mockReturnValue([
+      { locator, branch: "main", path: "skills" },
+    ]);
+    const app = new SkillFlowApp();
+    await writeRepoFiles(
+      app.store.getCatalogCheckoutPath(deriveSourceId(locator)),
+      Object.fromEntries(
+        Array.from({ length: 6 }, (_, index) => [
+          `skills/review-${index}/SKILL.md`,
+          skillDoc(`review-${index}`, "Review code."),
+        ]),
+      ),
+    );
+
+    const result = await app.findSkills("review");
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data.candidates).toHaveLength(5);
+    expect(result.data.candidates.every((candidate) =>
+      candidate.relativePath?.startsWith("skills/review-")
+    )).toBe(true);
+  });
 
   test("find falls back to stale built-in catalog cache with a warning", async () => {
     vi.spyOn(clawhubUtils, "searchClawHubSkills").mockResolvedValueOnce([]);

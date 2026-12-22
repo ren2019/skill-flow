@@ -2,10 +2,13 @@
   "protocolVersion": "1.0",
   "commands": [
     "bootstrap",
+    "scan-external-candidates",
     "list",
     "inspect-state-migration",
     "migrate-state",
     "inspect",
+    "inspect-router",
+    "inspect-skill-security",
     "inspect-enrichment",
     "search-import-groups",
     "scan-local-import-groups",
@@ -20,6 +23,7 @@
     "restore-collection-sources",
     "doctor",
     "adopt-external-source",
+    "migrate-external-skill",
     "configure-external-source",
     "external-status",
     "external-update",
@@ -27,8 +31,19 @@
     "usage-snapshot",
     "add",
     "apply",
+    "check-updates",
     "update",
     "uninstall",
-    "save-settings"
+    "upsert-project",
+    "forget-project",
+    "select-project-scope",
+    "project-scope-status",
+    "sync-project-scope",
+    "set-project-skill-override",
+    "save-skill-document",
+    "save-settings",
+    "agent-effective-view",
+    "copy-agent-configuration",
+    "bulk-source-operation"
   ]
 }

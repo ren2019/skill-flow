@@ -6,16 +6,22 @@ struct SettingsView: View {
     @State private var openDropdown: DropdownKind?
     @State private var targetedAgentRowTargetId: String?
     @State private var isTargetingAgentListEnd = false
+    @State private var draggingAgentTargetId: String?
+    @State private var isUpdateDetailPresented = false
     @Bindable var viewModel: SettingsViewModel
 
     var theme: DesktopThemeMode = .light
     var detectedTargetIds: [String] = []
+    var routerSummaries: [String: MainViewModel.RouterTargetSummary] = [:]
+    var onRefreshRouterSummary: (() async -> Void)? = nil
+    var onOpenBackupsFolder: (() -> Void)? = nil
     var onEditCustomAgent: (String) -> Void = { _ in }
 
     private enum DropdownKind: Hashable {
         case accent
         case language
-        case logLevel
+        case updateMode
+        case skillUpdateInterval
     }
 
     private struct DropdownOption: Identifiable, Hashable {
@@ -71,7 +77,7 @@ struct SettingsView: View {
         case pageBackground
     }
 
-    private let controlColumnWidth: CGFloat = 168
+    private let controlColumnWidth: CGFloat = SettingsView.actionControlWidth
     private let dropdownControlWidth: CGFloat = 148
 
     private var colorScheme: ColorScheme {
@@ -110,10 +116,32 @@ struct SettingsView: View {
         }
     }
 
-    private var logLevelOptions: [DropdownOption] {
-        ["debug", "info", "warn", "error"].map { level in
-            DropdownOption(id: level, title: t("settings.option.log_level.\(level)"), swatch: nil)
+    private var currentUpdateMode: UpdateAutomationMode {
+        viewModel.updateSnapshot.preferences.mode
+    }
+
+    private var updateModeOptions: [DropdownOption] {
+        UpdateAutomationMode.allCases.map { mode in
+            DropdownOption(
+                id: mode.rawValue,
+                title: t("settings.option.update_mode.\(mode.rawValue)"),
+                swatch: nil
+            )
         }
+    }
+
+    private var skillUpdateIntervalOptions: [DropdownOption] {
+        [15, 30, 60, 180].map { minutes in
+            DropdownOption(
+                id: "\(minutes)",
+                title: t("settings.option.skill_updates.interval.\(minutes)"),
+                swatch: nil
+            )
+        }
+    }
+
+    private var skillSourceUpdatesSectionZIndex: Double {
+        openDropdown == .skillUpdateInterval ? 20 : 0
     }
 
     private var appearanceSectionZIndex: Double {
@@ -125,9 +153,9 @@ struct SettingsView: View {
         }
     }
 
-    private var advancedSectionZIndex: Double {
+    private var applicationUpdateSectionZIndex: Double {
         switch openDropdown {
-        case .logLevel:
+        case .updateMode:
             return 20
         default:
             return 0
@@ -136,13 +164,18 @@ struct SettingsView: View {
 
     var body: some View {
         customContent
+            .task { await viewModel.updater.check(trigger: .settingsOpened) }
+            .sheet(isPresented: $isUpdateDetailPresented) {
+                DesktopUpdateDetailView(viewModel: viewModel, theme: theme, onClose: { isUpdateDetailPresented = false })
+                    .environment(\.locale, locale)
+            }
     }
 
     private var customContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 settingsSection(
-                    title: t("settings.section.appearance"),
+                    title: t("settings.section.appearance_display"),
                     rows: {
                         settingsRow(title: t("settings.row.theme.title"), description: t("settings.row.theme.description")) {
                             Picker(t("settings.row.theme.title"), selection: $viewModel.themeModeRawValue) {
@@ -184,13 +217,7 @@ struct SettingsView: View {
                                 onSelect: { viewModel.desktopLanguageRawValue = $0 }
                             )
                         }
-                    }
-                )
-                .zIndex(appearanceSectionZIndex)
 
-                settingsSection(
-                    title: t("settings.section.menu_bar"),
-                    rows: {
                         settingsRow(title: t("settings.row.home_card_density.title"), description: t("settings.row.home_card_density.description")) {
                             Picker(t("settings.row.home_card_density.title"), selection: $viewModel.homeCardDensityRawValue) {
                                 Text(t("settings.option.card_density.comfortable")).tag(DesktopCardDensity.comfortable.rawValue)
@@ -214,6 +241,7 @@ struct SettingsView: View {
                         }
                     }
                 )
+                .zIndex(appearanceSectionZIndex)
 
                 settingsSection(
                     title: t("settings.section.agent_display"),
@@ -224,77 +252,186 @@ struct SettingsView: View {
                 )
 
                 settingsSection(
-                    title: t("settings.section.application_update"),
+                    title: t("settings.section.skill_sync_updates"),
                     rows: {
-                        settingsRow(title: t("settings.row.current_version.title"), description: t("settings.row.current_version.description")) {
-                            Text(viewModel.currentVersion)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(AppTheme.textPrimary(for: theme))
+                        settingsRow(
+                            title: t("settings.row.deployment_strategy.title"),
+                            description: t("settings.row.deployment_strategy.description")
+                        ) {
+                            Picker(t("settings.row.deployment_strategy.title"), selection: $viewModel.globalDeploymentStrategy) {
+                                Text(t("settings.option.deployment_strategy.symlink")).tag("symlink")
+                                Text(t("settings.option.deployment_strategy.copy")).tag("copy")
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(width: controlColumnWidth, alignment: .trailing)
+                            .environment(\.colorScheme, colorScheme)
                         }
 
-                        settingsRow(title: t("settings.row.check_updates.title"), description: updateStatusDescription) {
-                            if viewModel.updateStatus == .checking || viewModel.updateStatus == .installing {
-                                settingsActionLoadingIndicator()
-                            } else {
-                                settingsActionButton(updateActionTitle) {
-                                    Task {
-                                        if viewModel.updateStatus == .updateAvailable {
-                                            await viewModel.installUpdate()
-                                        } else {
-                                            await viewModel.checkForUpdates()
+                        settingsRow(
+                            title: t("settings.row.skill_updates.enabled.title"),
+                            description: t("settings.row.skill_updates.enabled.description")
+                        ) {
+                            Toggle("", isOn: $viewModel.skillUpdateEnabled)
+                                .labelsHidden()
+                        }
+
+                        if viewModel.skillUpdateEnabled {
+                            settingsRow(
+                                title: t("settings.row.skill_updates.mode.title"),
+                                description: t("settings.row.skill_updates.mode.description")
+                            ) {
+                                Picker(t("settings.row.skill_updates.mode.title"), selection: $viewModel.skillUpdateMode) {
+                                    Text(t("settings.option.skill_updates.check_only")).tag("check-only")
+                                    Text(t("settings.option.skill_updates.safe_auto_update")).tag("safe-auto-update")
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: controlColumnWidth, alignment: .trailing)
+                                .environment(\.colorScheme, colorScheme)
+                            }
+
+                            settingsRow(
+                                title: t("settings.row.skill_updates.interval.title"),
+                                description: t("settings.row.skill_updates.interval.description"),
+                                elevated: openDropdown == .skillUpdateInterval
+                            ) {
+                                dropdownControl(
+                                    kind: .skillUpdateInterval,
+                                    selectionTitle: t("settings.option.skill_updates.interval.\(viewModel.skillUpdateIntervalMinutes)"),
+                                    selectionSwatch: nil,
+                                    options: skillUpdateIntervalOptions,
+                                    selectedId: "\(viewModel.skillUpdateIntervalMinutes)",
+                                    width: controlColumnWidth,
+                                    onSelect: { selected in
+                                        if let value = Int(selected) {
+                                            viewModel.skillUpdateIntervalMinutes = value
                                         }
                                     }
-                                }
+                                )
                             }
                         }
 
-                        settingsRow(title: t("settings.row.open_releases.title"), description: t("settings.row.open_releases.description")) {
-                            settingsActionButton(t("settings.action.open_releases")) {
-                                viewModel.openReleasePage()
+                        HStack(alignment: .center, spacing: 8) {
+                            Image(systemName: "checkmark.shield.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(AppTheme.statusSuccess(for: theme))
+                            Text(t("settings.row.skill_updates.protection.description"))
+                                .font(.system(size: 11, weight: .regular))
+                                .foregroundStyle(AppTheme.textMuted(for: theme))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            if let onOpenBackupsFolder {
+                                Button(action: onOpenBackupsFolder) {
+                                    HStack(spacing: 4) {
+                                        Text(t("settings.row.skill_updates.open_backups"))
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Image(systemName: "arrow.up.forward.square")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .foregroundStyle(AppTheme.brand(for: currentAccent, in: theme))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                )
+                .zIndex(skillSourceUpdatesSectionZIndex)
+
+                settingsSection(
+                    title: t("settings.section.skill_router"),
+                    rows: {
+                        settingsRow(
+                            title: t("settings.row.skill_router.enabled.title"),
+                            description: t("settings.row.skill_router.enabled.description")
+                        ) {
+                            Toggle("", isOn: $viewModel.skillRouterEnabled)
+                                .labelsHidden()
+                        }
+
+                        if viewModel.skillRouterEnabled {
+                            routerSavingsSummaryStrip
+                                .task(id: "\(viewModel.skillRouterEnabled):\(viewModel.skillRouterBudget)") {
+                                    await onRefreshRouterSummary?()
+                                }
+
+                            settingsRow(
+                                title: t("settings.row.skill_router.budget.title"),
+                                description: t("settings.row.skill_router.budget.description")
+                            ) {
+                                VStack(alignment: .trailing, spacing: 6) {
+                                    routerBudgetPresetBar
+                                    routerTokenBudgetControl
+                                }
                             }
                         }
                     }
                 )
 
                 settingsSection(
-                    title: t("settings.section.general"),
+                    title: t("settings.section.app_and_maintenance"),
                     rows: {
+                        settingsRow(title: t("settings.row.current_version.title"), description: t("settings.row.current_version.description")) {
+                            HStack(spacing: 8) {
+                                Text(viewModel.currentVersion)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(AppTheme.textPrimary(for: theme))
+                                Button {
+                                    viewModel.openReleasePage()
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text("Releases")
+                                            .font(.system(size: 11, weight: .medium))
+                                        Image(systemName: "arrow.up.forward.square")
+                                            .font(.system(size: 10, weight: .medium))
+                                    }
+                                    .foregroundStyle(AppTheme.brand(for: currentAccent, in: theme))
+                                }
+                                .buttonStyle(.plain)
+                                .help(t("settings.row.open_releases.description"))
+                            }
+                        }
+
+                        settingsRow(
+                            title: t("settings.row.update_mode.title"),
+                            description: t("settings.row.update_mode.description.\(currentUpdateMode.rawValue)"),
+                            elevated: openDropdown == .updateMode
+                        ) {
+                            dropdownControl(
+                                kind: .updateMode,
+                                selectionTitle: t("settings.option.update_mode.\(currentUpdateMode.rawValue)"),
+                                selectionSwatch: nil,
+                                options: updateModeOptions,
+                                selectedId: currentUpdateMode.rawValue,
+                                width: controlColumnWidth,
+                                onSelect: { updateAutomationMode($0) }
+                            )
+                        }
+
+                        settingsRow(title: t("settings.row.check_updates.title"), description: updateStatusDescription) {
+                            updateActionControl
+                        }
+
+                        if viewModel.updateSnapshot.isBadgeDismissed && viewModel.updateSnapshot.isActive {
+                            HStack(spacing: 8) {
+                                Image(systemName: "eye.slash")
+                                Text(t("settings.update.badge_hidden"))
+                                Spacer()
+                                Button(t("settings.action.show_again")) {
+                                    viewModel.updater.setHeaderBadgeDismissed(false)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            .font(.system(size: 11))
+                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                        }
+
                         settingsRow(title: t("settings.row.launch_at_login.title"), description: t("settings.row.launch_at_login.description")) {
                             Toggle("", isOn: $viewModel.autoLaunch)
                                 .labelsHidden()
                         }
-                    }
-                )
 
-                settingsSection(
-                    title: t("settings.section.advanced"),
-                    rows: {
-                        settingsRow(
-                            title: t("settings.row.log_level.title"),
-                            description: t("settings.row.log_level.description"),
-                            elevated: openDropdown == .logLevel
-                        ) {
-                            dropdownControl(
-                                kind: .logLevel,
-                                selectionTitle: t("settings.option.log_level.\(viewModel.logLevel)"),
-                                selectionSwatch: nil,
-                                options: logLevelOptions,
-                                selectedId: viewModel.logLevel,
-                                onSelect: { viewModel.logLevel = $0 }
-                            )
-                        }
-
-                        settingsRow(title: t("settings.row.external_helper_override.title"), description: t("settings.row.external_helper_override.description")) {
-                            Toggle("", isOn: $viewModel.experimentalExternalHelper)
-                                .labelsHidden()
-                        }
-                    }
-                )
-                .zIndex(advancedSectionZIndex)
-
-                settingsSection(
-                    title: t("settings.section.maintenance"),
-                    rows: {
                         settingsRow(title: t("settings.row.clear_cache.title"), description: t("settings.row.clear_cache.description")) {
                             settingsActionButton(t("settings.action.clear_cache")) {
                                 viewModel.clearMetadataCache()
@@ -308,6 +445,7 @@ struct SettingsView: View {
                         }
                     }
                 )
+                .zIndex(applicationUpdateSectionZIndex)
             }
         }
         .frame(maxWidth: 900, alignment: .leading)
@@ -318,31 +456,181 @@ struct SettingsView: View {
         L10n.string(key, locale: locale, arguments: arguments)
     }
 
-    private var updateStatusDescription: String {
-        switch viewModel.updateStatus {
-        case .idle:
-            return t("settings.row.check_updates.description.idle")
-        case .checking:
-            return t("settings.row.check_updates.description.checking")
-        case .installing:
-            return t("settings.row.check_updates.description.installing")
-        case .installerOpened:
-            return t("settings.row.check_updates.description.installer_opened")
-        case .upToDate:
-            return t("settings.row.check_updates.description.up_to_date", viewModel.latestVersion ?? viewModel.currentVersion)
-        case .updateAvailable:
-            return t("settings.row.check_updates.description.available", viewModel.latestVersion ?? "-")
-        case .runningNewerBuild:
-            return t("settings.row.check_updates.description.newer_local", viewModel.latestVersion ?? "-")
-        case .failed:
-            return t("settings.row.check_updates.description.failed")
+    private var updatePhase: UpdatePhase {
+        viewModel.updateSnapshot.phase
+    }
+
+    @ViewBuilder
+    private var updateActionControl: some View {
+        switch updatePhase {
+        case .checking, .installing, .restarting:
+            settingsActionLoadingIndicator()
+        case let .preparing(_, step):
+            settingsActionProgressButton(
+                updateProgressButtonTitle(for: step),
+                progress: step.progressFraction
+            ) {
+                isUpdateDetailPresented = true
+            }
+        case let .available(_, installability):
+            if case .manualOnly = installability {
+                settingsActionButton(DesktopUpdateDetailView.openReleasesButtonTitle(locale: locale)) {
+                    viewModel.updater.openReleasePage()
+                }
+            } else {
+                settingsActionButton(t("settings.action.download_update")) {
+                    Task { await viewModel.updater.download() }
+                }
+            }
+        case let .readyToInstall(_, installability, gate):
+            switch gate {
+            case .waitingForIdle:
+                settingsActionButton(t("settings.action.cancel_waiting")) {
+                    viewModel.updater.cancelPendingRestart()
+                }
+            case .blockedByOperation:
+                settingsActionButton(t("settings.action.view_update_details")) {
+                    isUpdateDetailPresented = true
+                }
+            case .ready:
+                if case .manualOnly = installability {
+                    settingsActionButton(DesktopUpdateDetailView.openReleasesButtonTitle(locale: locale)) {
+                        viewModel.updater.openReleasePage()
+                    }
+                } else {
+                    settingsActionButton(t("settings.action.restart_update")) {
+                        Task { await viewModel.updater.install(mode: .whenIdle) }
+                    }
+                }
+            }
+        case let .failed(failure):
+            settingsActionButton(
+                failure.stage == .check ? t("settings.action.retry_check") : t("settings.action.view_update_details")
+            ) {
+                if failure.stage == .check {
+                    Task { await viewModel.updater.check(trigger: .manual) }
+                } else {
+                    isUpdateDetailPresented = true
+                }
+            }
+        default:
+            settingsActionButton(t("settings.action.check_updates")) {
+                Task { await viewModel.updater.check(trigger: .manual) }
+            }
         }
     }
 
-    private var updateActionTitle: String {
-        viewModel.updateStatus == .updateAvailable
-            ? t("settings.action.install_update")
-            : t("settings.action.check_updates")
+    private func updateAutomationMode(_ rawValue: String) {
+        guard let mode = UpdateAutomationMode(rawValue: rawValue) else { return }
+        var preferences = viewModel.updateSnapshot.preferences
+        preferences.mode = mode
+        viewModel.updater.updatePreferences(preferences)
+    }
+
+    private func updateProgressButtonTitle(for step: PrepareStep) -> String {
+        Self.updateProgressButtonTitle(for: step, locale: locale)
+    }
+
+    static func updateProgressButtonTitle(for step: PrepareStep, locale: Locale) -> String {
+        switch step {
+        case .downloading:
+            return "\(Int(step.progressFraction * 100))%"
+        case let .retrying(attempt, maxAttempts):
+            return "\(attempt)/\(maxAttempts)"
+        case .verifyingChecksum:
+            return L10n.string("settings.update.stage.checksum", locale: locale)
+        case .unpacking:
+            return L10n.string("settings.update.stage.unpacking", locale: locale)
+        case .verifyingSignature:
+            return L10n.string("settings.update.stage.signature", locale: locale)
+        }
+    }
+
+    private func updateProgressTitle(for step: PrepareStep) -> String {
+        Self.updateProgressTitle(for: step, locale: locale)
+    }
+
+    static func updateProgressTitle(for step: PrepareStep, locale: Locale) -> String {
+        switch step {
+        case let .downloading(receivedBytes, totalBytes, _):
+            let percent = "\(Int(step.progressFraction * 100))%"
+            return L10n.string(
+                "settings.update.progress.short",
+                locale: locale,
+                arguments: [percent, formatBytes(receivedBytes), formatBytes(totalBytes ?? 0)]
+            )
+        case let .retrying(attempt, maxAttempts):
+            return L10n.string(
+                "settings.update.progress.reconnecting",
+                locale: locale,
+                arguments: [attempt, maxAttempts]
+            )
+        case .verifyingChecksum:
+            return L10n.string("settings.update.stage.checksum", locale: locale)
+        case .unpacking:
+            return L10n.string("settings.update.stage.unpacking", locale: locale)
+        case .verifyingSignature:
+            return L10n.string("settings.update.stage.signature", locale: locale)
+        }
+    }
+
+    private var updateStatusDescription: String {
+        switch updatePhase {
+        case .idle:
+            return t("settings.row.check_updates.description.idle")
+        case .sourceBuild:
+            return t("settings.row.check_updates.description.source_build")
+        case .checking:
+            return t("settings.row.check_updates.description.checking")
+        case let .upToDate(checkedAt):
+            return DesktopUpdateDetailView.upToDateStatusText(
+                currentVersion: viewModel.currentVersion,
+                checkedAt: checkedAt,
+                locale: locale
+            )
+        case let .newerLocalBuild(version, _):
+            return t("settings.row.check_updates.description.newer_local", version)
+        case let .available(release, installability):
+            return installabilityDescription(installability, version: release.version)
+        case let .preparing(_, step):
+            return updateProgressTitle(for: step)
+        case let .readyToInstall(release, installability, gate):
+            let base = t("settings.row.check_updates.description.ready", release.version)
+            return gateDescription(gate, installability: installability, fallback: base)
+        case .installing:
+            return t("settings.row.check_updates.description.installing")
+        case .restarting:
+            return t("settings.row.check_updates.description.restarting")
+        case let .failed(failure):
+            return failure.detailMessage ?? t("settings.row.check_updates.description.\(failure.stage.rawValue)_failed")
+        }
+    }
+
+    private func installabilityDescription(_ installability: Installability, version: String) -> String {
+        switch installability {
+        case .automatic:
+            return t("settings.row.check_updates.description.available", version)
+        case .requiresAdmin:
+            return t("settings.update.installability.requires_admin")
+        case let .manualOnly(reason):
+            return t("settings.update.installability.manual_only.\(reason.rawValue)")
+        }
+    }
+
+    private func gateDescription(_ gate: RestartGate, installability: Installability, fallback: String) -> String {
+        switch gate {
+        case .ready:
+            return fallback
+        case .blockedByOperation:
+            return t("settings.row.check_updates.description.blocked")
+        case .waitingForIdle:
+            return t("settings.update.waiting_for_idle")
+        }
+    }
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "-" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     @ViewBuilder
@@ -440,12 +728,19 @@ struct SettingsView: View {
     private func agentDisplayRow(_ row: SettingsViewModel.AgentDisplayRow) -> some View {
         let contentOpacity = row.isVisible ? 1.0 : 0.45
         let backgroundOpacity = row.isVisible ? 1.0 : 0.55
+        let isDragging = draggingAgentTargetId == row.targetId
 
         return HStack(alignment: .center, spacing: 12) {
             AgentDragHandle(theme: theme, accent: currentAccent)
-                .draggable(row.targetId) {
+                .onDrag {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        draggingAgentTargetId = row.targetId
+                    }
+                    return NSItemProvider(object: NSString(string: row.targetId))
+                } preview: {
                     settingsAgentDragPreview(row: row)
                 }
+                .scaleEffect(isDragging ? 1.08 : 1)
                 .opacity(contentOpacity)
 
             settingsAgentIcon(targetId: row.targetId, fallbackText: row.shortLabel)
@@ -500,6 +795,14 @@ struct SettingsView: View {
                 .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
                 .opacity(backgroundOpacity)
         }
+        .scaleEffect(isDragging ? 0.985 : 1)
+        .opacity(isDragging ? 0.62 : 1)
+        .shadow(
+            color: isDragging ? AppTheme.brand(for: currentAccent, in: theme).opacity(0.22) : .clear,
+            radius: isDragging ? 12 : 0,
+            y: isDragging ? 5 : 0
+        )
+        .animation(.easeOut(duration: 0.14), value: isDragging)
         .dropDestination(for: String.self) { items, _ in
             guard let sourceId = items.first,
                   let destinationIndex = agentRows.firstIndex(where: { $0.targetId == row.targetId })
@@ -590,6 +893,12 @@ struct SettingsView: View {
     }
 
     private func moveAgentIfNeeded(sourceId: String, destinationIndex: Int) {
+        defer {
+            withAnimation(.easeOut(duration: 0.14)) {
+                draggingAgentTargetId = nil
+            }
+        }
+
         guard let sourceIndex = agentRows.firstIndex(where: { $0.targetId == sourceId }) else {
             return
         }
@@ -600,6 +909,154 @@ struct SettingsView: View {
             to: min(adjustedDestination, agentRows.count),
             detectedTargetIds: detectedTargetIds
         )
+    }
+
+    private var routerSavingsSummaryStrip: some View {
+        let activeRouted = routerSummaries.values.filter { $0.mode == "router" }
+        let routedCount = activeRouted.reduce(0) { $0 + $1.routedCount }
+        let directTokens = activeRouted.reduce(0) { $0 + $1.directEstimatedTokens }
+        let usedTokens = activeRouted.reduce(0) { $0 + $1.usedTokens }
+        let savedTokens = max(0, directTokens - usedTokens)
+
+        return HStack(spacing: 8) {
+            Image(systemName: routedCount > 0 ? "sparkles" : "info.circle")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(routedCount > 0 ? AppTheme.statusSuccess(for: theme) : AppTheme.textMuted(for: theme))
+            if routedCount > 0 {
+                Text(
+                    t(
+                        "settings.row.skill_router.savings_summary",
+                        routedCount,
+                        Self.formattedInt(savedTokens),
+                        Self.formattedInt(directTokens),
+                        Self.formattedInt(usedTokens)
+                    )
+                )
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(AppTheme.textPrimary(for: theme))
+            } else {
+                Text(t("settings.row.skill_router.savings_idle"))
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Self.controlBackground(for: .pageBackground, theme: theme))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+        }
+    }
+
+    private var routerBudgetPresetBar: some View {
+        let presets: [(Int, String)] = [
+            (512, t("settings.option.skill_router.preset.compact")),
+            (1024, t("settings.option.skill_router.preset.balanced")),
+            (2048, t("settings.option.skill_router.preset.generous")),
+        ]
+        return HStack(spacing: 4) {
+            ForEach(presets, id: \.0) { value, label in
+                let isSelected = viewModel.skillRouterBudget == value
+                Button {
+                    viewModel.skillRouterBudget = value
+                } label: {
+                    Text(label)
+                        .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(
+                            isSelected
+                                ? AppTheme.brand(for: currentAccent, in: theme)
+                                : AppTheme.textMuted(for: theme)
+                        )
+                        .frame(maxWidth: .infinity, minHeight: 24)
+                        .background(
+                            isSelected
+                                ? AppTheme.brand(for: currentAccent, in: theme).opacity(theme == .dark ? 0.22 : 0.14)
+                                : Self.controlBackground(for: .pageBackground, theme: theme)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(
+                                    isSelected
+                                        ? AppTheme.brand(for: currentAccent, in: theme).opacity(0.42)
+                                        : AppTheme.cardBorder(for: theme),
+                                    lineWidth: 0.5
+                                )
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(width: controlColumnWidth)
+    }
+
+    private static func formattedInt(_ value: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    private var routerTokenBudgetControl: some View {
+        let minBudget = 128
+        let maxBudget = 16384
+        let step = 128
+        return HStack(spacing: 0) {
+            Button {
+                viewModel.skillRouterBudget = max(minBudget, viewModel.skillRouterBudget - step)
+            } label: {
+                Image(systemName: "minus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(
+                        viewModel.skillRouterBudget > minBudget
+                            ? AppTheme.textPrimary(for: theme)
+                            : AppTheme.textMuted(for: theme).opacity(0.45)
+                    )
+                    .frame(width: 30, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.skillRouterBudget <= minBudget)
+
+            Rectangle()
+                .fill(AppTheme.cardBorder(for: theme))
+                .frame(width: 0.5, height: 18)
+
+            Text("\(viewModel.skillRouterBudget)")
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(AppTheme.textPrimary(for: theme))
+                .frame(maxWidth: .infinity, alignment: .center)
+
+            Rectangle()
+                .fill(AppTheme.cardBorder(for: theme))
+                .frame(width: 0.5, height: 18)
+
+            Button {
+                viewModel.skillRouterBudget = min(maxBudget, viewModel.skillRouterBudget + step)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(
+                        viewModel.skillRouterBudget < maxBudget
+                            ? AppTheme.textPrimary(for: theme)
+                            : AppTheme.textMuted(for: theme).opacity(0.45)
+                    )
+                    .frame(width: 30, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.skillRouterBudget >= maxBudget)
+        }
+        .frame(width: controlColumnWidth, height: 32)
+        .background(Self.controlBackground(for: .pageBackground, theme: theme))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+        }
     }
 
     private func settingsActionButton(_ title: String, action: @escaping () -> Void) -> some View {
@@ -615,6 +1072,39 @@ struct SettingsView: View {
                         .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
                 }
                 .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .desktopMotionButton(kind: .primary, theme: theme, accent: currentAccent, isEnabled: true)
+    }
+
+    private func settingsActionProgressButton(
+        _ title: String,
+        progress: Double,
+        action: @escaping () -> Void
+    ) -> some View {
+        let clampedProgress = min(max(progress, 0), 1)
+        return Button(action: action) {
+            ZStack(alignment: .leading) {
+                Self.controlBackground(for: .pageBackground, theme: theme)
+                Rectangle()
+                    .fill(AppTheme.brand(for: currentAccent, in: theme).opacity(theme == .dark ? 0.28 : 0.18))
+                    .frame(width: controlColumnWidth * clampedProgress)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(AppTheme.brand(for: currentAccent, in: theme))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 8)
+                    .frame(width: controlColumnWidth, height: Self.actionControlHeight)
+            }
+            .frame(width: controlColumnWidth, height: Self.actionControlHeight)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
         .desktopMotionButton(kind: .primary, theme: theme, accent: currentAccent, isEnabled: true)
@@ -643,8 +1133,10 @@ struct SettingsView: View {
         selectionSwatch: Color?,
         options: [DropdownOption],
         selectedId: String,
+        width: CGFloat? = nil,
         onSelect: @escaping (String) -> Void
     ) -> some View {
+        let resolvedWidth = width ?? dropdownControlWidth
         Button {
             openDropdown = openDropdown == kind ? nil : kind
         } label: {
@@ -667,7 +1159,7 @@ struct SettingsView: View {
                     .foregroundStyle(AppTheme.textMuted(for: theme))
             }
             .padding(.horizontal, 10)
-            .frame(width: dropdownControlWidth, height: 32, alignment: .leading)
+            .frame(width: resolvedWidth, height: 32, alignment: .leading)
             .background(Self.controlBackground(for: .pageBackground, theme: theme))
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay {
@@ -701,6 +1193,7 @@ struct SettingsView: View {
                                 Text(option.title)
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(AppTheme.textPrimary(for: theme))
+                                    .lineLimit(1)
 
                                 Spacer(minLength: 8)
 
@@ -711,7 +1204,7 @@ struct SettingsView: View {
                                 }
                             }
                             .padding(.horizontal, 10)
-                            .frame(width: dropdownControlWidth, height: 30, alignment: .leading)
+                            .frame(width: resolvedWidth, height: 30, alignment: .leading)
                             .background(option.id == selectedId ? AppTheme.toolbarButtonBackground(for: theme) : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 7))
                             .contentShape(Rectangle())
@@ -736,7 +1229,7 @@ struct SettingsView: View {
                 .offset(y: 38)
             }
         }
-        .frame(width: dropdownControlWidth, alignment: .trailing)
+        .frame(width: resolvedWidth, alignment: .trailing)
         .zIndex(openDropdown == kind ? 10 : 0)
     }
 
@@ -744,6 +1237,7 @@ struct SettingsView: View {
         isElevated ? 30 : 0
     }
 
+    static let actionControlWidth: CGFloat = 168
     static let actionControlHeight: CGFloat = 32
 
     static func controlBackground(for token: ControlSurfaceToken, theme: DesktopThemeMode) -> Color {

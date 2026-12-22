@@ -74,6 +74,244 @@ private struct HomeSidebarTagDropDelegate: DropDelegate {
     }
 }
 
+private enum HomeSidebarAgentDragCoordinateSpace {
+    static let name = "home-sidebar-agent-reorder"
+}
+
+private struct HomeSidebarChipFramePreferenceKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+private struct HomeSidebarAgentEventMonitor: NSViewRepresentable {
+    let frames: [String: CGRect]
+    let onDragChanged: (String, CGPoint) -> Void
+    let onDragEnded: (String, CGPoint) -> Void
+
+    func makeNSView(context: Context) -> AgentEventMonitorNSView {
+        let view = AgentEventMonitorNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ view: AgentEventMonitorNSView, context: Context) {
+        update(view)
+    }
+
+    private func update(_ view: AgentEventMonitorNSView) {
+        view.frames = frames
+        view.onDragChanged = onDragChanged
+        view.onDragEnded = onDragEnded
+    }
+}
+
+private final class AgentEventMonitorNSView: NSView {
+    var frames: [String: CGRect] = [:]
+    var onDragChanged: ((String, CGPoint) -> Void)?
+    var onDragEnded: ((String, CGPoint) -> Void)?
+
+    private var localMonitor: Any?
+    private var sourceAgentID: String?
+    private var longPressWorkItem: DispatchWorkItem?
+    private var isLongPressActive = false
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeMonitor()
+        guard window != nil else { return }
+        localMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        ) { [weak self] event in
+            self?.handle(event)
+            return event
+        }
+    }
+
+    private func removeMonitor() {
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+    }
+
+    private func handle(_ event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        switch event.type {
+        case .leftMouseDown:
+            guard sourceAgentID == nil,
+                  let source = frames.first(where: { _, frame in
+                      frame.minX...frame.maxX ~= point.x
+                  })?.key else {
+                return
+            }
+            sourceAgentID = source
+            isLongPressActive = false
+            longPressWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self, self.sourceAgentID != nil else { return }
+                self.isLongPressActive = true
+            }
+            longPressWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: workItem)
+        case .leftMouseDragged:
+            guard let sourceAgentID, isLongPressActive else { return }
+            onDragChanged?(sourceAgentID, point)
+        case .leftMouseUp:
+            guard let sourceAgentID else { return }
+            if isLongPressActive {
+                onDragEnded?(sourceAgentID, point)
+            }
+            resetInteraction()
+        default:
+            break
+        }
+    }
+
+    private func resetInteraction() {
+        longPressWorkItem?.cancel()
+        longPressWorkItem = nil
+        sourceAgentID = nil
+        isLongPressActive = false
+    }
+}
+
+private struct HomeSidebarAgentReorderModifier: ViewModifier {
+    let agentID: String?
+    @Binding var activeAgentID: String?
+    @Binding var activeTargetAgentID: String?
+    @Binding var activePlacement: HomeTagMovePlacement
+    @Binding var activeDragTranslation: CGSize
+    let onMoveAgent: ((String, String, HomeTagMovePlacement) -> Void)?
+
+    @State private var isTargeted = false
+    @State private var placement: HomeTagMovePlacement = .before
+
+    func body(content: Content) -> some View {
+        guard let agentID, let onMoveAgent else {
+            return AnyView(content)
+        }
+
+        return AnyView(
+            content
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: HomeSidebarChipFramePreferenceKey.self,
+                            value: [
+                                agentID: proxy.frame(
+                                    in: .named(HomeSidebarAgentDragCoordinateSpace.name)
+                                )
+                            ]
+                        )
+                    }
+                }
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear
+                            .onDrop(
+                                of: [.text],
+                                delegate: HomeSidebarAgentDropDelegate(
+                                    targetAgentID: agentID,
+                                    targetWidth: proxy.size.width,
+                                    isTargeted: $isTargeted,
+                                    placement: $placement,
+                                    onMoveAgent: onMoveAgent
+                                )
+                            )
+                    }
+                }
+                .offset(
+                    x: activeAgentID == agentID ? activeDragTranslation.width : 0,
+                    y: activeAgentID == agentID ? -6 : 0
+                )
+                .scaleEffect(activeAgentID == agentID ? 1.06 : 1)
+                .shadow(
+                    color: activeAgentID == agentID ? Color.black.opacity(0.22) : .clear,
+                    radius: activeAgentID == agentID ? 8 : 0,
+                    y: activeAgentID == agentID ? 5 : 0
+                )
+                .zIndex(activeAgentID == agentID ? 2 : 0)
+                .overlay(alignment: placement == .before ? .leading : .trailing) {
+                    if isTargeted {
+                        Rectangle()
+                            .fill(Color.accentColor)
+                            .frame(width: 2)
+                            .padding(.vertical, 2)
+                    }
+                }
+                .overlay(alignment: activePlacement == .before ? .leading : .trailing) {
+                    if activeTargetAgentID == agentID, activeAgentID != agentID {
+                        Capsule()
+                            .fill(Color.accentColor)
+                            .frame(width: 3, height: MainView.homeFilterPillHeight + 6)
+                            .shadow(color: Color.accentColor.opacity(0.35), radius: 3)
+                            .offset(x: activePlacement == .before ? -4 : 4)
+                    }
+                }
+        )
+    }
+}
+
+private struct HomeSidebarAgentDropDelegate: DropDelegate {
+    let targetAgentID: String
+    let targetWidth: CGFloat
+    @Binding var isTargeted: Bool
+    @Binding var placement: HomeTagMovePlacement
+    let onMoveAgent: (String, String, HomeTagMovePlacement) -> Void
+
+    func dropEntered(info: DropInfo) {
+        isTargeted = true
+        updatePlacement(for: info.location.x)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        updatePlacement(for: info.location.x)
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        guard let provider = info.itemProviders(for: [.text]).first else {
+            return false
+        }
+        let dropPlacement = placement
+
+        provider.loadItem(forTypeIdentifier: UTType.text.identifier, options: nil) { item, _ in
+            let value: String?
+            if let data = item as? Data {
+                value = String(data: data, encoding: .utf8)
+            } else if let string = item as? NSString {
+                value = string as String
+            } else {
+                value = item as? String
+            }
+
+            guard let sourceAgentID = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !sourceAgentID.isEmpty,
+                  sourceAgentID != "all",
+                  sourceAgentID != targetAgentID
+            else {
+                return
+            }
+
+            DispatchQueue.main.async {
+                onMoveAgent(sourceAgentID, targetAgentID, dropPlacement)
+            }
+        }
+        return true
+    }
+
+    private func updatePlacement(for locationX: CGFloat) {
+        placement = locationX < targetWidth / 2 ? .before : .after
+    }
+}
+
 private enum GroupEditorTab: String, CaseIterable, Identifiable {
     case create
     case merge
@@ -153,9 +391,14 @@ struct MainView: View {
     let detailContainer: DetailScreenContainer
 
     @State private var updateButtonRotation: Double = 0
-    @State private var projectScopeRefreshButtonRotation: Double = 0
+    @State private var projectToForget: String?
     @State private var searchFocusResetToken = 0
     @State private var isHomeSidebarVisible = true
+    @State private var homeAgentDragFrames: [String: CGRect] = [:]
+    @State private var activeHomeAgentDragID: String?
+    @State private var activeHomeAgentDropTargetID: String?
+    @State private var activeHomeAgentDropPlacement: HomeTagMovePlacement = .before
+    @State private var activeHomeAgentDragTranslation: CGSize = .zero
     @State private var isEditCustomAgentPresented = false
     @State private var editingCustomAgentId: String?
     @State private var customAgentDraft = SettingsViewModel.CustomAgentDraft()
@@ -164,6 +407,10 @@ struct MainView: View {
     @State private var renameDraft = ""
     @State private var renameOriginalDisplayName = ""
     @State private var isGroupEditorPresented = false
+    @State private var isUpdateDetailPresented = false
+    @State private var agentCopyDialogMode: AgentCopyDialogMode?
+    @State private var projectEditorDraft: ProjectEditorDraft?
+    @State private var isSavingProjectEditor = false
     @State private var groupEditorTab: GroupEditorTab = .create
     @State private var groupEditorName = ""
     @State private var groupEditorSelectedSkills = Set<CollectionSkillRef>()
@@ -330,15 +577,114 @@ struct MainView: View {
                     .zIndex(60)
                 }
 
-                if let toast = viewModel.toast {
-                    toastBanner(toast)
-                        .padding(.top, 16)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                        .onTapGesture {
-                            viewModel.dismissToast()
+                if let copyMode = agentCopyDialogMode {
+                    let anchorId = copyMode.anchorAgentId
+                    let candidateIds: [String] = {
+                        let others = viewModel.visibleTargetIds().filter { $0 != anchorId }
+                        if case .importIntoSelected = copyMode {
+                            let allScopeCards = viewModel.groupCards(matching: "")
+                            let withGroups = others.filter { candidateId in
+                                allScopeCards.contains { card in
+                                    card.targets.first(where: { $0.id == candidateId })?.isEnabled == true
+                                }
+                            }
+                            return withGroups.isEmpty ? others : withGroups
                         }
+                        return others
+                    }()
+                    ZStack {
+                        Color.black.opacity(theme == .dark ? 0.35 : 0.18)
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                agentCopyDialogMode = nil
+                            }
+
+                        CopyAgentConfigDialog(
+                            mode: copyMode,
+                            candidateAgentIds: candidateIds,
+                            labelForAgent: { viewModel.importTargetLabel(for: $0) },
+                            previewProvider: { sourceId, targetIds, replaceTarget in
+                                viewModel.agentCopyPreview(
+                                    fromAgentId: sourceId,
+                                    toAgentIds: targetIds,
+                                    replaceTarget: replaceTarget
+                                )
+                            },
+                            isBusy: viewModel.isCopyingAgentConfiguration,
+                            theme: theme,
+                            accent: accent,
+                            locale: locale,
+                            onCancel: {
+                                agentCopyDialogMode = nil
+                            },
+                            onConfirm: { fromId, toIds, conflictPolicy in
+                                Task {
+                                    let ok = await viewModel.copyAgentConfiguration(
+                                        fromAgentId: fromId,
+                                        toAgentIds: toIds,
+                                        conflictPolicy: conflictPolicy
+                                    )
+                                    if ok {
+                                        agentCopyDialogMode = nil
+                                    }
+                                }
+                            }
+                        )
+                        .frame(maxWidth: 440)
+                        .shadow(color: AppTheme.softShadow(for: theme), radius: 18, y: 8)
+                    }
+                    .transition(.opacity)
+                    .zIndex(62)
                 }
+
+                if projectEditorDraft != nil {
+                    ZStack {
+                        Color.black.opacity(theme == .dark ? 0.35 : 0.18)
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if !isSavingProjectEditor {
+                                    projectEditorDraft = nil
+                                }
+                            }
+
+                        ProjectEditorDialog(
+                            draft: Binding(
+                                get: { projectEditorDraft ?? ProjectEditorDraft(projectId: nil, title: "", projectPath: "") },
+                                set: { projectEditorDraft = $0 }
+                            ),
+                            isBusy: isSavingProjectEditor,
+                            theme: theme,
+                            accent: accent,
+                            locale: locale,
+                            onCancel: {
+                                projectEditorDraft = nil
+                            },
+                            onSave: {
+                                guard let draft = projectEditorDraft else { return }
+                                isSavingProjectEditor = true
+                                Task {
+                                    let ok = await viewModel.upsertProject(
+                                        projectId: draft.projectId,
+                                        projectPath: draft.projectPath,
+                                        title: draft.title
+                                    )
+                                    isSavingProjectEditor = false
+                                    if ok {
+                                        projectEditorDraft = nil
+                                    }
+                                }
+                            }
+                        )
+                        .frame(maxWidth: 440)
+                        .shadow(color: AppTheme.softShadow(for: theme), radius: 18, y: 8)
+                    }
+                    .transition(.opacity)
+                    .zIndex(63)
+                }
+
+                MainToastOverlayView(viewModel: viewModel, theme: theme)
             }
         }
         .onChange(of: viewModel.pendingDetailRename) {
@@ -352,9 +698,37 @@ struct MainView: View {
             }
         }
         .tint(AppTheme.brand(for: accent))
+        .sheet(isPresented: $isUpdateDetailPresented) {
+            DesktopUpdateDetailView(
+                viewModel: settingsViewModel,
+                theme: theme,
+                onClose: { isUpdateDetailPresented = false }
+            )
+            .environment(\.locale, locale)
+        }
+        .confirmationDialog(
+            t("project_scope.forget.confirm.title"),
+            isPresented: Binding(
+                get: { projectToForget != nil },
+                set: { if !$0 { projectToForget = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(t("project_scope.forget"), role: .destructive) {
+                guard let projectId = projectToForget else { return }
+                projectToForget = nil
+                Task { await viewModel.forgetProject(projectId) }
+            }
+            Button(t("settings.action.cancel"), role: .cancel) {
+                projectToForget = nil
+            }
+        }
         .onAppear {
             focusedSearchField = nil
             scheduleImplicitSearchFocusReset(for: homeViewModel.currentRoute)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await viewModel.refreshFromExternalStateChangeIfNeeded() }
         }
         .onChange(of: homeViewModel.currentRoute) { _, newValue in
             if !Self.shouldAutofocusSearchField(for: newValue) {
@@ -371,12 +745,6 @@ struct MainView: View {
             }
         }
         .background(WindowFirstResponderResetter(resetToken: searchFocusResetToken))
-        .task(id: viewModel.toast?.id) {
-            guard let toast = viewModel.toast, toast.style != .loading else { return }
-            let toastId = toast.id
-            try? await Task.sleep(for: .seconds(2))
-            viewModel.dismissToast(id: toastId)
-        }
         .onChange(of: viewModel.isUpdatingCurrentGroup) { _, isUpdating in
             if isUpdating {
                 withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
@@ -385,29 +753,6 @@ struct MainView: View {
             } else {
                 withAnimation(.easeInOut(duration: 0.28)) {
                     updateButtonRotation = 0
-                }
-            }
-        }
-        .onChange(of: viewModel.isRefreshing) { _, isRefreshing in
-            if isRefreshing {
-                withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
-                    projectScopeRefreshButtonRotation = 360
-                }
-            } else {
-                withAnimation(.easeInOut(duration: 0.28)) {
-                    projectScopeRefreshButtonRotation = 0
-                }
-            }
-        }
-        .task(id: isImportPage) {
-            guard isImportPage, localizedImportSearchPrompts.count > 1 else { return }
-            while !Task.isCancelled, isImportPage {
-                try? await Task.sleep(for: .seconds(2.2))
-                guard !Task.isCancelled, isImportPage else { break }
-                await MainActor.run {
-                    withAnimation(.easeInOut(duration: 0.28)) {
-                        importScreenState.placeholderIndex = (importScreenState.placeholderIndex + 1) % localizedImportSearchPrompts.count
-                    }
                 }
             }
         }
@@ -518,7 +863,15 @@ struct MainView: View {
             if isHomePage {
                 headerLogoRow
             } else {
-                toolbarIconButton(.back) { navigation.showHome() }
+                toolbarIconButton(.back) {
+                    if case .detail = homeViewModel.currentRoute, detailContainer.hasUnsavedEditingChanges {
+                        detailContainer.requestLeaveWithUnsavedChanges {
+                            navigation.showHome()
+                        }
+                    } else {
+                        navigation.showHome()
+                    }
+                }
 
                 Text(currentPageTitle)
                     .font(.system(size: topBarTitleSize, weight: .semibold))
@@ -637,9 +990,14 @@ struct MainView: View {
                 .foregroundStyle(AppTheme.textMuted(for: theme))
             ZStack(alignment: .leading) {
                 if Self.shouldShowSearchPrompt(query: importScreenState.searchText, isFocused: focusedSearchField == .importPage) {
-                    importSearchPromptLabel(activeImportSearchPrompt)
-                        .font(.system(size: 12, weight: .regular, design: .monospaced))
-                        .allowsHitTesting(false)
+                    ImportSearchPromptRotatorView(
+                        importScreenState: importScreenState,
+                        locale: locale,
+                        accent: accent,
+                        theme: theme
+                    )
+                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                    .allowsHitTesting(false)
                 }
 
                 TextField("", text: $importScreenState.searchText)
@@ -673,47 +1031,25 @@ struct MainView: View {
         }
     }
 
-    private func importSearchPromptLabel(_ prompt: ImportSearchPrompt) -> some View {
-        HStack(spacing: 0) {
-            ZStack {
-                Text(prompt.leadingText)
-                    .id("leading-\(prompt.id)")
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .bottom).combined(with: .opacity),
-                        removal: .move(edge: .top).combined(with: .opacity)
-                    ))
-            }
-            .foregroundStyle(AppTheme.importSearchPromptText(for: accent, in: theme))
-            .frame(width: Self.importPromptLeadingWidth(for: locale), alignment: .center)
-            Text(prompt.fixedText)
-                .foregroundStyle(AppTheme.importSearchPromptFixedText(for: theme))
-            ZStack {
-                Text(prompt.trailingText)
-                    .id("trailing-\(prompt.id)")
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .bottom).combined(with: .opacity),
-                        removal: .move(edge: .top).combined(with: .opacity)
-                    ))
-            }
-            .foregroundStyle(AppTheme.importSearchPromptText(for: accent, in: theme))
-            .frame(width: Self.importPromptTrailingWidth(for: locale), alignment: .center)
-        }
-    }
-
-    private var localizedImportSearchPrompts: [ImportSearchPrompt] {
-        Self.importSearchPrompts(locale: locale)
-    }
-
-    private var activeImportSearchPrompt: ImportSearchPrompt {
-        let prompts = localizedImportSearchPrompts
-        guard !prompts.isEmpty else {
-            return ImportSearchPrompt(leadingText: "", fixedText: "", trailingText: "")
-        }
-        return prompts[importScreenState.placeholderIndex % prompts.count]
-    }
-
     private var importButton: some View {
-        toolbarIconButton(.import) { navigation.showImportPage() }
+        toolbarIconButton(.import) {
+            Task {
+                await homeContainer.showImportPage()
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if !viewModel.externalSkillCandidates.isEmpty {
+                Circle()
+                    .fill(AppTheme.brand(for: accent, in: theme))
+                    .frame(width: 7, height: 7)
+                    .overlay {
+                        Circle()
+                            .stroke(AppTheme.headerBackground(for: theme), lineWidth: 1.5)
+                    }
+                    .offset(x: 2, y: -2)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     private var usageButton: some View {
@@ -724,12 +1060,12 @@ struct MainView: View {
         HStack(spacing: Self.importHeaderItemSpacing(forWindowWidth: width)) {
             importModeButton(.recommended, titleKey: "import.mode.recommended", icon: .importRecommended)
             importModeButton(.localScan, titleKey: "import.mode.local_scan", icon: .importLocalScan)
-            importLocalButton
         }
     }
 
     private func importModeButton(_ mode: ImportPageMode, titleKey: String, icon: ActionIcon) -> some View {
         let isSelected = importContainer.importPageMode == mode
+        let badgeCount = mode == .localScan ? importContainer.localDiscoveryBadgeCount : 0
         return Button {
             importContainer.setImportPageMode(mode)
         } label: {
@@ -741,6 +1077,15 @@ struct MainView: View {
                     .foregroundStyle(isSelected ? AppTheme.brand(for: accent, in: theme) : AppTheme.textPrimary(for: theme))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(AppTheme.brand(for: accent, in: theme))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(AppTheme.brand(for: accent, in: theme).opacity(theme == .dark ? 0.24 : 0.14))
+                        .clipShape(Capsule())
+                }
             }
             .padding(.horizontal, 11)
             .frame(height: Self.headerSearchFieldHeight)
@@ -873,13 +1218,53 @@ struct MainView: View {
     }
 
     private var homeUpdateButton: some View {
-        toolbarIconButton(.update) {
+        Button {
             Task { await viewModel.updateAllGroupsFromHome() }
+        } label: {
+            Group {
+                if viewModel.isUpdatingAnyGroup {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.75)
+                } else {
+                    actionIcon(.update, size: 14)
+                        .foregroundStyle(AppTheme.textPrimary(for: theme))
+                }
+            }
+            .frame(width: Self.toolbarButtonSize, height: Self.toolbarButtonSize)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .desktopMotionButton(kind: .icon, theme: theme, accent: accent, isEnabled: !viewModel.isUpdatingAnyGroup)
+        .frame(width: Self.toolbarButtonSize, height: Self.toolbarButtonSize)
+        .contentShape(Rectangle())
+        .background(AppTheme.headerControlFill(for: theme))
+        .shadow(color: AppTheme.controlShadow(for: theme), radius: 4, x: 0, y: 2)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
+        }
+        .accessibilityLabel(toolbarIconLabel(.update))
     }
 
     private var settingsButton: some View {
         toolbarIconButton(.settings) { navigation.showSettings() }
+    }
+
+    @ViewBuilder
+    private var applicationUpdateIndicator: some View {
+        AppUpdateIndicatorButton(
+            snapshot: settingsViewModel.updateSnapshot,
+            updater: settingsViewModel.updater,
+            theme: theme,
+            accent: accent,
+            size: Self.toolbarButtonSize,
+            locale: locale,
+            allowDismiss: true,
+            onOpen: { isUpdateDetailPresented = true }
+        )
+        .frame(width: Self.toolbarButtonSize, height: Self.toolbarButtonSize)
     }
 
     private var usageRefreshButton: some View {
@@ -1096,7 +1481,10 @@ struct MainView: View {
                 gridColumnCount: layout.gridColumnCount,
                 gridFrameWidth: layout.gridFrameWidth,
                 theme: theme,
-                accent: accent
+                accent: accent,
+                onChooseLocalDirectory: {
+                    presentImportLocalDirectoryPanel()
+                }
             )
         case .usage:
             UsageScreen(
@@ -1109,6 +1497,13 @@ struct MainView: View {
                 viewModel: settingsViewModel,
                 theme: theme,
                 detectedTargetIds: viewModel.detectedTargetIdsForSettings,
+                routerSummaries: viewModel.routerSummariesByTarget,
+                onRefreshRouterSummary: {
+                    await viewModel.loadRouterSummary()
+                },
+                onOpenBackupsFolder: {
+                    openBackupsFolder()
+                },
                 onEditCustomAgent: { targetId in
                     beginEditCustomAgent(targetId: targetId)
                 }
@@ -1173,7 +1568,8 @@ struct MainView: View {
         let searchWidth = Self.homeMainHeaderSearchWidth(
             forMainColumnWidth: mainColumnWidth,
             reservedHorizontalPadding: reservedPadding,
-            includesSidebarToggle: !isSidebarVisible
+            includesSidebarToggle: !isSidebarVisible,
+            includesUpdateIndicator: settingsViewModel.updateSnapshot.showsHeaderIndicator
         )
 
         return HStack(spacing: Self.homeMainHeaderItemSpacing(includesSidebarToggle: !isSidebarVisible)) {
@@ -1185,6 +1581,7 @@ struct MainView: View {
                 .frame(width: Self.homeMainHeaderBrandWidth, alignment: .leading)
             homeSearchField(width: searchWidth)
             Spacer(minLength: 0)
+            applicationUpdateIndicator
             importButton
             usageButton
             groupEditorButton
@@ -1208,8 +1605,25 @@ struct MainView: View {
         visibleCards: [GroupCardModel],
         isSidebarVisible: Bool
     ) -> some View {
-        Group {
-            if visibleCards.isEmpty {
+        let gridFrameWidth = Self.homeGridFrameWidth(
+            forWindowWidth: layout.width,
+            isSidebarVisible: isSidebarVisible
+        )
+        let selectedProjectId: String? = {
+            if case .project(let projectId) = viewModel.selectedProjectScope {
+                return projectId
+            }
+            return nil
+        }()
+        let selectedProjectItem = selectedProjectId.flatMap { projectId in
+            let partitions = homeContainer.partitionedRecentProjectScopes()
+            return (partitions.available + partitions.unavailable).first { $0.projectId == projectId }
+        }
+        let selectedAgentId = homeContainer.selectedHomeAgentFilterId()
+        let hasContextBars = selectedProjectId != nil || selectedAgentId != nil
+
+        return VStack(spacing: 0) {
+            if visibleCards.isEmpty && !hasContextBars {
                 gridSection(
                     layout: layout,
                     homeTagSnapshot: homeTagSnapshot,
@@ -1219,17 +1633,94 @@ struct MainView: View {
                     .padding(.horizontal, 16)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else {
-                ScrollView {
-                    gridSection(
-                        layout: layout,
-                        homeTagSnapshot: homeTagSnapshot,
-                        groupCards: visibleCards,
-                        isSidebarVisible: isSidebarVisible
-                    )
-                        .padding(.horizontal, 16)
-                        .padding(.top, 16)
-                        .padding(.bottom, 24)
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 12) {
+                        if let projectId = selectedProjectId {
+                            HStack {
+                                Spacer(minLength: 0)
+                                HomeProjectContextBar(
+                                    projectTitle: selectedProjectItem?.title ?? projectId,
+                                    projectPath: selectedProjectItem?.projectPath,
+                                    summary: viewModel.projectScopeStatusByProjectId[projectId],
+                                    isSyncing: viewModel.syncingProjectScopeId == projectId,
+                                    theme: theme,
+                                    accent: accent,
+                                    locale: locale,
+                                    onSync: {
+                                        Task { await viewModel.syncProjectScope(projectId: projectId) }
+                                    },
+                                    onRefresh: {
+                                        Task { await viewModel.refreshProjectScopeStatus(projectId: projectId) }
+                                    }
+                                )
+                                .frame(maxWidth: gridFrameWidth, alignment: .leading)
+                                Spacer(minLength: 0)
+                            }
+                            .task(id: projectId) {
+                                await viewModel.refreshProjectScopeStatus(projectId: projectId)
+                            }
+                        }
+
+                        if let agentId = selectedAgentId {
+                            let scopeKey = viewModel.agentEffectiveCacheKey(
+                                agentId: agentId,
+                                scope: viewModel.currentProjectScope()
+                            )
+                            let otherTargets = viewModel.visibleTargetIds().filter { $0 != agentId }
+                            let canExport = !otherTargets.isEmpty
+                            let allScopeCards = viewModel.groupCards(matching: "")
+                            let canImport = otherTargets.contains { otherId in
+                                allScopeCards.contains { card in
+                                    card.targets.first(where: { $0.id == otherId })?.isEnabled == true
+                                }
+                            }
+                            HStack {
+                                Spacer(minLength: 0)
+                                HomeAgentContextBar(
+                                    agentId: agentId,
+                                    agentLabel: viewModel.importTargetLabel(for: agentId),
+                                    groupCount: visibleCards.count,
+                                    summary: viewModel.agentEffectiveSummary(for: agentId),
+                                    routerSummary: settingsViewModel.skillRouterEnabled ? viewModel.routerSummariesByTarget[agentId] : nil,
+                                    isLoading: viewModel.loadingAgentEffectiveKey == scopeKey,
+                                    canExportConfiguration: canExport,
+                                    canImportConfiguration: canImport,
+                                    theme: theme,
+                                    accent: accent,
+                                    locale: locale,
+                                    onExportConfiguration: {
+                                        agentCopyDialogMode = .exportFromSelected(agentId: agentId)
+                                    },
+                                    onImportConfiguration: {
+                                        agentCopyDialogMode = .importIntoSelected(agentId: agentId)
+                                    },
+                                    onClearFilter: {
+                                        homeContainer.setSelectedHomeAgentFilter(nil)
+                                    }
+                                )
+                                .frame(maxWidth: gridFrameWidth, alignment: .leading)
+                                Spacer(minLength: 0)
+                            }
+                            .task(id: "\(scopeKey):\(visibleCards.count):\(settingsViewModel.skillRouterEnabled)") {
+                                await viewModel.loadAgentEffectiveSummary(agentId: agentId)
+                                if settingsViewModel.skillRouterEnabled {
+                                    await viewModel.loadRouterSummary()
+                                }
+                            }
+                        }
+
+                        gridSection(
+                            layout: layout,
+                            homeTagSnapshot: homeTagSnapshot,
+                            groupCards: visibleCards,
+                            isSidebarVisible: isSidebarVisible
+                        )
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 16)
+                    .padding(.bottom, 24)
                 }
+                .scrollIndicators(.never)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1318,6 +1809,9 @@ struct MainView: View {
                                 onToggleAllTargets: {
                                     Task { await viewModel.toggleAllTargets(sourceId: card.id) }
                                 },
+                                onRetryConfiguration: {
+                                    viewModel.retryConfiguration(sourceId: card.id)
+                                },
                                 groupTagItems: homeTagSnapshot.tagsBySourceID[card.id] ?? [],
                                 groupTagSuggestions: homeTagSnapshot.suggestionsBySourceID[card.id] ?? [],
                                 canCreateGroupTag: (homeTagSnapshot.tagsBySourceID[card.id] ?? []).count < GroupTagController.maximumTagCount,
@@ -1332,6 +1826,7 @@ struct MainView: View {
                                     homeContainer.setSelectedHomeTagFilterKey(item.id)
                                 }
                             )
+                            .equatable()
                         }
                     }
                     .task(id: groupCards.map(\.id).joined(separator: "|")) {
@@ -1472,45 +1967,19 @@ struct MainView: View {
         NSWorkspace.shared.open(url)
     }
 
+    private func openBackupsFolder() {
+        let backupsURL = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(".skillflow", isDirectory: true)
+            .appendingPathComponent("backups", isDirectory: true)
+        try? FileManager.default.createDirectory(at: backupsURL, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(backupsURL)
+    }
+
     private func openExternalURL(_ rawValue: String) {
         guard let url = URL(string: rawValue) else {
             return
         }
         NSWorkspace.shared.open(url)
-    }
-
-    private func pageSectionCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        content()
-            .padding(16)
-            .background(AppTheme.surface(for: theme))
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(AppTheme.cardBorder(for: theme), lineWidth: 0.5)
-            }
-    }
-
-    private func sectionHeader(title: String, subtitle: String, badge: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(AppTheme.textPrimary(for: theme))
-                if !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(AppTheme.textMuted(for: theme))
-                }
-            }
-            Spacer()
-            Text(badge)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .padding(.horizontal, 8)
-                .frame(height: 22)
-                .background(AppTheme.toolbarButtonBackground(for: theme))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .foregroundStyle(AppTheme.textPrimary(for: theme))
-        }
     }
 
     private func emptyState(title: String, subtitle: String, chromed: Bool = true) -> some View {
@@ -1549,25 +2018,50 @@ struct MainView: View {
                     homeContainer.setSelectedHomeStatusFilter(optionId)
                 }
 
-                homeSidebarChipSection(sectionId: HomeSidebarSectionID.sourceType, title: t("home.sidebar.source_type"), options: homeSourceTypeChipItems(groupCards: groupCards), selectedId: homeContainer.selectedHomeSourceTypeFilterId()) { optionId in
-                    homeContainer.setSelectedHomeSourceTypeFilter(optionId)
-                }
-
+                let tagOptions = homeTagChipItems(snapshot: homeTagSnapshot, groupCards: groupCards)
                 homeSidebarChipSection(
                     sectionId: HomeSidebarSectionID.tags,
                     title: t("home.sidebar.tags"),
-                    options: homeTagChipItems(snapshot: homeTagSnapshot, groupCards: groupCards),
+                    options: tagOptions,
                     selectedId: homeTagSnapshot.selectedKey ?? "all",
                     onSelect: { optionId in
                         homeContainer.setSelectedHomeTagFilterKey(optionId == "all" ? nil : optionId)
                     },
                     onMoveTag: { sourceTagID, targetTagID, placement in
-                        homeContainer.moveHomeTag(sourceTagID: sourceTagID, targetTagID: targetTagID, placement: placement)
+                        homeContainer.moveHomeTag(
+                            sourceTagID: sourceTagID,
+                            targetTagID: targetTagID,
+                            placement: placement,
+                            visibleTagIDs: tagOptions.filter { $0.id != "all" }.map(\.id)
+                        )
+                    },
+                    headerAction: homeContainer.hasCustomHomeTagOrder()
+                        ? { homeContainer.resetHomeTagOrder() }
+                        : nil,
+                    headerActionHelp: t("home.sidebar.tags.reset_order")
+                )
+
+                let visibleAgentTargetIds = homeAgentOptions.filter { $0.id != "all" }.map(\.id)
+                homeSidebarChipSection(
+                    sectionId: HomeSidebarSectionID.agents,
+                    title: t("home.sidebar.agents"),
+                    options: homeAgentOptions,
+                    selectedId: selectedHomeAgentFilterId ?? "all",
+                    onSelect: { optionId in
+                        homeContainer.setSelectedHomeAgentFilter(optionId == "all" ? nil : optionId)
+                    },
+                    onMoveAgent: { sourceAgentID, targetAgentID, placement in
+                        homeContainer.moveHomeAgent(
+                            sourceId: sourceAgentID,
+                            targetId: targetAgentID,
+                            placement: placement,
+                            visibleTargetIds: visibleAgentTargetIds
+                        )
                     }
                 )
 
-                homeSidebarChipSection(sectionId: HomeSidebarSectionID.agents, title: t("home.sidebar.agents"), options: homeAgentOptions, selectedId: selectedHomeAgentFilterId ?? "all") { optionId in
-                    homeContainer.setSelectedHomeAgentFilter(optionId == "all" ? nil : optionId)
+                homeSidebarChipSection(sectionId: HomeSidebarSectionID.sourceType, title: t("home.sidebar.source_type"), options: homeSourceTypeChipItems(groupCards: groupCards), selectedId: homeContainer.selectedHomeSourceTypeFilterId()) { optionId in
+                    homeContainer.setSelectedHomeSourceTypeFilter(optionId)
                 }
 
                 homeSidebarProjectSection(groupCards: groupCards)
@@ -1576,6 +2070,7 @@ struct MainView: View {
             .padding(.top, 16)
             .padding(.bottom, 18)
         }
+        .scrollIndicators(.never)
     }
 
     private func homeSidebarColumn(
@@ -1648,6 +2143,15 @@ struct MainView: View {
                 title = t("home.sidebar.all")
             }
             return HomeSidebarChipItem(id: option.id, title: title, count: option.count, accent: nil, showsHashPrefix: false)
+        }.sorted { left, right in
+            if left.id == "all" { return true }
+            if right.id == "all" { return false }
+            let leftCount = left.count ?? 0
+            let rightCount = right.count ?? 0
+            if leftCount != rightCount {
+                return leftCount > rightCount
+            }
+            return left.title.localizedCaseInsensitiveCompare(right.title) == .orderedAscending
         }
     }
 
@@ -1675,35 +2179,70 @@ struct MainView: View {
         options: [HomeSidebarChipItem],
         selectedId: String,
         onSelect: @escaping (String) -> Void,
-        onMoveTag: ((String, String, HomeTagMovePlacement) -> Void)? = nil
+        onMoveTag: ((String, String, HomeTagMovePlacement) -> Void)? = nil,
+        onMoveAgent: ((String, String, HomeTagMovePlacement) -> Void)? = nil,
+        headerAction: (() -> Void)? = nil,
+        headerActionHelp: String? = nil
     ) -> some View {
         let expanded = homeContainer.isHomeSidebarSectionExpanded(sectionId)
 
         return VStack(alignment: .leading, spacing: 8) {
-            Button {
-                homeContainer.toggleHomeSidebarSection(sectionId)
-            } label: {
-                HStack(spacing: 8) {
-                    Text(title)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(AppTheme.textMuted(for: theme))
-                        .lineLimit(1)
-                        .textCase(.uppercase)
-                    Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                Button {
+                    homeContainer.toggleHomeSidebarSection(sectionId)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(title)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                            .lineLimit(1)
+                            .textCase(.uppercase)
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(expanded ? t("home.sidebar.collapse") : t("home.sidebar.expand")): \(title)")
+
+                if let headerAction {
+                    Button(action: headerAction) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(headerActionHelp ?? title)
+                }
+
+                Button {
+                    homeContainer.toggleHomeSidebarSection(sectionId)
+                } label: {
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(AppTheme.textMuted(for: theme))
                         .frame(width: Self.homeSidebarToggleButtonSize, alignment: .center)
+                        .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(expanded ? t("home.sidebar.collapse") : t("home.sidebar.expand")): \(title)")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(expanded ? t("home.sidebar.collapse") : t("home.sidebar.expand")): \(title)")
 
             if expanded {
                 WrappingHStack(horizontalSpacing: 6, verticalSpacing: 6) {
                     ForEach(options) { option in
-                        homeSidebarChip(option: option, isSelected: selectedId == option.id, onMoveTag: onMoveTag) {
+                        homeSidebarChip(
+                            option: option,
+                            isSelected: selectedId == option.id,
+                            onMoveTag: onMoveTag,
+                            onMoveAgent: onMoveAgent,
+                            agentFrames: homeAgentDragFrames,
+                            activeAgentID: $activeHomeAgentDragID,
+                            activeTargetAgentID: $activeHomeAgentDropTargetID,
+                            activePlacement: $activeHomeAgentDropPlacement,
+                            activeDragTranslation: $activeHomeAgentDragTranslation
+                        ) {
                             onSelect(option.id)
                         }
                     }
@@ -1712,7 +2251,17 @@ struct MainView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 6) {
                         ForEach(options) { option in
-                            homeSidebarChip(option: option, isSelected: selectedId == option.id, onMoveTag: onMoveTag) {
+                            homeSidebarChip(
+                                option: option,
+                                isSelected: selectedId == option.id,
+                                onMoveTag: onMoveTag,
+                                onMoveAgent: onMoveAgent,
+                                agentFrames: homeAgentDragFrames,
+                                activeAgentID: $activeHomeAgentDragID,
+                                activeTargetAgentID: $activeHomeAgentDropTargetID,
+                                activePlacement: $activeHomeAgentDropPlacement,
+                                activeDragTranslation: $activeHomeAgentDragTranslation
+                            ) {
                                 onSelect(option.id)
                             }
                         }
@@ -1723,12 +2272,79 @@ struct MainView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .coordinateSpace(name: HomeSidebarAgentDragCoordinateSpace.name)
+        .background {
+            if onMoveAgent != nil {
+                HomeSidebarAgentEventMonitor(
+                    frames: homeAgentDragFrames,
+                    onDragChanged: { sourceAgentID, location in
+                        activeHomeAgentDragID = sourceAgentID
+                        updateHomeAgentDragTranslation(sourceAgentID: sourceAgentID, location: location)
+                        updateHomeAgentDropTarget(sourceAgentID: sourceAgentID, location: location)
+                    },
+                    onDragEnded: { sourceAgentID, location in
+                        updateHomeAgentDragTranslation(sourceAgentID: sourceAgentID, location: location)
+                        updateHomeAgentDropTarget(sourceAgentID: sourceAgentID, location: location)
+                        defer {
+                            activeHomeAgentDragID = nil
+                            activeHomeAgentDropTargetID = nil
+                            activeHomeAgentDragTranslation = .zero
+                        }
+                        guard let targetAgentID = activeHomeAgentDropTargetID,
+                              targetAgentID != sourceAgentID else {
+                            return
+                        }
+                        onMoveAgent?(sourceAgentID, targetAgentID, activeHomeAgentDropPlacement)
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .onPreferenceChange(HomeSidebarChipFramePreferenceKey.self) { frames in
+            guard onMoveAgent != nil else {
+                return
+            }
+            if homeAgentDragFrames != frames {
+                homeAgentDragFrames = frames
+            }
+        }
+    }
+
+    private func updateHomeAgentDragTranslation(sourceAgentID: String, location: CGPoint) {
+        guard let sourceFrame = homeAgentDragFrames[sourceAgentID] else {
+            activeHomeAgentDragTranslation = .zero
+            return
+        }
+        activeHomeAgentDragTranslation = CGSize(
+            width: location.x - sourceFrame.midX,
+            height: 0
+        )
+    }
+
+    private func updateHomeAgentDropTarget(sourceAgentID: String, location: CGPoint) {
+        let candidate = homeAgentDragFrames
+            .filter { id, _ in id != sourceAgentID }
+            .min { left, right in
+                abs(location.x - left.value.midX) < abs(location.x - right.value.midX)
+            }
+        guard let candidate else {
+            activeHomeAgentDropTargetID = nil
+            return
+        }
+        activeHomeAgentDropTargetID = candidate.key
+        activeHomeAgentDropPlacement = location.x < candidate.value.midX ? .before : .after
     }
 
     private func homeSidebarChip(
         option: HomeSidebarChipItem,
         isSelected: Bool,
         onMoveTag: ((String, String, HomeTagMovePlacement) -> Void)? = nil,
+        onMoveAgent: ((String, String, HomeTagMovePlacement) -> Void)? = nil,
+        agentFrames: [String: CGRect],
+        activeAgentID: Binding<String?>,
+        activeTargetAgentID: Binding<String?>,
+        activePlacement: Binding<HomeTagMovePlacement>,
+        activeDragTranslation: Binding<CGSize>,
         action: @escaping () -> Void
     ) -> some View {
         homeFilterPill(
@@ -1739,21 +2355,43 @@ struct MainView: View {
             isSelected: isSelected,
             tagID: option.id == "all" ? nil : option.id,
             onMoveTag: onMoveTag,
+            agentID: option.id == "all" ? nil : option.id,
+            agentFrames: agentFrames,
+            activeAgentID: activeAgentID,
+            activeTargetAgentID: activeTargetAgentID,
+            activePlacement: activePlacement,
+            activeDragTranslation: activeDragTranslation,
+            onMoveAgent: onMoveAgent,
             action: action
         )
     }
 
     private func homeSidebarProjectSection(groupCards: [GroupCardModel]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 2) {
                 Text(t("home.sidebar.projects"))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(AppTheme.textMuted(for: theme))
                     .lineLimit(1)
                     .textCase(.uppercase)
                 Spacer(minLength: 0)
+                Button {
+                    projectEditorDraft = ProjectEditorDraft(projectId: nil, title: "", projectPath: "")
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(AppTheme.textMuted(for: theme))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .desktopMotionButton(kind: .icon, theme: theme, accent: accent, isEnabled: true)
+                .help(t("project_scope.editor.add_title"))
+                .accessibilityLabel(t("project_scope.editor.add_title"))
+
                 homeProjectScopeRefreshButton
             }
+            .padding(.trailing, 2)
 
             homeProjectScopeList(groupCards: groupCards)
         }
@@ -1761,12 +2399,17 @@ struct MainView: View {
     }
 
     private func homeProjectScopeList(groupCards: [GroupCardModel]) -> some View {
-        let projects = homeContainer.recentProjectScopes()
+        let partitions = homeContainer.partitionedRecentProjectScopes()
+        let isUnavailableExpanded = homeContainer.isUnavailableProjectsExpanded()
+        let hasSelectedUnavailableProject = partitions.unavailable.contains {
+            viewModel.selectedProjectScope == .project($0.projectId)
+        }
 
         return VStack(alignment: .leading, spacing: 6) {
             homeProjectScopeRow(
                 title: t("project_scope.global"),
                 projectPath: nil,
+                pathStatus: nil,
                 count: groupCards.count,
                 isSelected: viewModel.selectedProjectScope == .global
             ) {
@@ -1775,127 +2418,170 @@ struct MainView: View {
                 }
             }
 
-            ForEach(projects, id: \.projectId) { item in
+            ForEach(partitions.available, id: \.projectId) { item in
                 homeProjectScopeRow(
                     title: item.title,
+                    projectId: item.projectId,
                     projectPath: item.projectPath,
-                    count: nil,
-                    isSelected: viewModel.selectedProjectScope == .project(item.projectId)
+                    pathStatus: item.pathStatus,
+                    count: homeContainer.enabledGroupCount(forProjectId: item.projectId),
+                    isSelected: viewModel.selectedProjectScope == .project(item.projectId),
+                    action: {
+                        Task {
+                            await homeContainer.selectProjectScope(.project(item.projectId))
+                        }
+                    },
+                    onEdit: {
+                        projectEditorDraft = ProjectEditorDraft(
+                            projectId: item.projectId,
+                            title: item.title,
+                            projectPath: item.projectPath ?? ""
+                        )
+                    },
+                    onForget: {
+                        projectToForget = item.projectId
+                    }
+                )
+            }
+
+            if !partitions.unavailable.isEmpty {
+                homeUnavailableProjectsToggleRow(
+                    count: partitions.unavailable.count,
+                    isExpanded: isUnavailableExpanded,
+                    hasSelectedProject: hasSelectedUnavailableProject
                 ) {
-                    Task {
-                        await homeContainer.selectProjectScope(.project(item.projectId))
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        homeContainer.toggleUnavailableProjectsExpanded()
+                    }
+                }
+
+                if isUnavailableExpanded {
+                    ForEach(partitions.unavailable, id: \.projectId) { item in
+                        homeProjectScopeRow(
+                            title: item.title,
+                            projectId: item.projectId,
+                            projectPath: item.projectPath,
+                            pathStatus: item.pathStatus,
+                            count: nil,
+                            isSelected: false,
+                            action: {},
+                            onEdit: {
+                                projectEditorDraft = ProjectEditorDraft(
+                                    projectId: item.projectId,
+                                    title: item.title,
+                                    projectPath: item.projectPath ?? ""
+                                )
+                            },
+                            onForget: {
+                                projectToForget = item.projectId
+                            }
+                        )
                     }
                 }
             }
         }
     }
 
-    private var homeProjectScopeRefreshButton: some View {
-        Button {
-            Task {
-                await homeContainer.refreshProjectScopes()
+    private func homeUnavailableProjectsToggleRow(
+        count: Int,
+        isExpanded: Bool,
+        hasSelectedProject: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let showsSelectedAccent = !isExpanded && hasSelectedProject
+        return Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+                    .frame(width: 12, alignment: .center)
+
+                Text(t("project_scope.unavailable_section"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+                    .lineLimit(1)
+
+                Spacer(minLength: 0)
+
+                Text("\(count)")
+                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+                    .lineLimit(1)
+                    .padding(.trailing, 6)
+                    .frame(minWidth: 24, minHeight: 20, alignment: .trailing)
             }
-        } label: {
-            actionIcon(.update, size: 12)
-                .foregroundStyle(AppTheme.textPrimary(for: theme))
-                .rotationEffect(.degrees(projectScopeRefreshButtonRotation))
-                .frame(width: Self.homeProjectScopeRefreshButtonSize, height: Self.homeProjectScopeRefreshButtonSize)
-                .contentShape(Rectangle())
+            .padding(.leading, 10)
+            .padding(.trailing, 2)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                Self.projectScopePillBackground(
+                    isSelected: showsSelectedAccent,
+                    accent: accent,
+                    theme: theme
+                )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(
+                        showsSelectedAccent ? AppTheme.brand(for: accent, in: theme).opacity(0.35) : Color.clear,
+                        lineWidth: 0.5
+                    )
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .desktopMotionButton(kind: .icon, theme: theme, accent: accent, isEnabled: !viewModel.isRefreshing)
-        .disabled(viewModel.isRefreshing)
-        .opacity(viewModel.isRefreshing ? 0.62 : 1.0)
-        .background(
-            viewModel.isRefreshing
-                ? AppTheme.brand(for: accent, in: theme).opacity(theme == .dark ? 0.24 : 0.18)
-                : AppTheme.scopePillBackground(isSelected: false, for: theme)
+        .accessibilityLabel(
+            "\(isExpanded ? t("home.sidebar.collapse") : t("home.sidebar.expand")): \(t("project_scope.unavailable_section")) (\(count))"
         )
-        .clipShape(RoundedRectangle(cornerRadius: Self.homeProjectPillCornerRadius))
-        .overlay {
-            RoundedRectangle(cornerRadius: Self.homeProjectPillCornerRadius)
-                .stroke(
-                    viewModel.isRefreshing ? AppTheme.brand(for: accent, in: theme).opacity(0.35) : Color.clear,
-                    lineWidth: 0.5
-                )
-        }
+    }
+
+    private var homeProjectScopeRefreshButton: some View {
+        HomeProjectScopeRefreshButtonView(
+            viewModel: viewModel,
+            theme: theme,
+            accent: accent,
+            onRefresh: {
+                await homeContainer.refreshProjectScopes()
+            }
+        )
     }
 
     private func homeProjectScopeRow(
         title: String,
+        projectId: String? = nil,
         projectPath: String?,
+        pathStatus: String?,
         count: Int?,
         isSelected: Bool,
-        action: @escaping () -> Void
+        action: @escaping () -> Void,
+        onEdit: (() -> Void)? = nil,
+        onForget: (() -> Void)? = nil
     ) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Button(action: action) {
-                HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(AppTheme.textPrimary(for: theme))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+        let isUnavailable = projectId != nil && pathStatus != nil && pathStatus != "usable"
+        let hasDriftWarning = projectId.flatMap { id -> Bool? in
+            guard !isUnavailable,
+                  let summary = viewModel.projectScopeStatusByProjectId[id] else { return nil }
+            return summary.excludeStatus == "drifted"
+        } ?? false
 
-                        if let projectPath {
-                            Text(projectPath)
-                                .font(.system(size: 10, weight: .regular))
-                                .foregroundStyle(AppTheme.textMuted(for: theme))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if let count {
-                        Text("\(count)")
-                            .font(.system(size: 10, weight: .regular))
-                            .foregroundStyle(AppTheme.textMuted(for: theme))
-                            .lineLimit(1)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            if let projectPath {
-                Button {
-                    openPath(projectPath)
-                } label: {
-                    Image(systemName: "arrow.up.forward.square")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(AppTheme.textMuted(for: theme))
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .desktopMotionButton(kind: .icon, theme: theme, accent: accent, isEnabled: true)
-                .help(projectPath)
-                .accessibilityLabel(projectPath)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .desktopMotionChip(
-            kind: .pill,
+        return HomeProjectScopeRowView(
+            title: title,
+            projectId: projectId,
+            projectPath: projectPath,
+            isUnavailable: isUnavailable,
+            hasDriftWarning: hasDriftWarning,
+            count: count,
+            isSelected: isSelected,
             theme: theme,
             accent: accent,
-            isEnabled: true,
-            isSelected: isSelected
+            locale: locale,
+            action: action,
+            onEdit: onEdit,
+            onReveal: projectPath.map { path in { openPath(path) } },
+            onForget: onForget
         )
-        .background(AppTheme.scopePillBackground(isSelected: isSelected, for: theme))
-        .clipShape(RoundedRectangle(cornerRadius: 7))
-        .overlay {
-            RoundedRectangle(cornerRadius: 7)
-                .stroke(
-                    isSelected ? AppTheme.brand(for: accent, in: theme).opacity(0.28) : Color.clear,
-                    lineWidth: 0.5
-                )
-        }
     }
 
     private func homeFilterPill(
@@ -1906,6 +2592,13 @@ struct MainView: View {
         isSelected: Bool,
         tagID: String? = nil,
         onMoveTag: ((String, String, HomeTagMovePlacement) -> Void)? = nil,
+        agentID: String? = nil,
+        agentFrames: [String: CGRect] = [:],
+        activeAgentID: Binding<String?> = .constant(nil),
+        activeTargetAgentID: Binding<String?> = .constant(nil),
+        activePlacement: Binding<HomeTagMovePlacement> = .constant(.before),
+        activeDragTranslation: Binding<CGSize> = .constant(.zero),
+        onMoveAgent: ((String, String, HomeTagMovePlacement) -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
@@ -1941,6 +2634,16 @@ struct MainView: View {
         }
         .buttonStyle(.plain)
         .opacity(isSelected ? 1.0 : 0.58)
+        .modifier(
+            HomeSidebarAgentReorderModifier(
+                agentID: agentID,
+                activeAgentID: activeAgentID,
+                activeTargetAgentID: activeTargetAgentID,
+                activePlacement: activePlacement,
+                activeDragTranslation: activeDragTranslation,
+                onMoveAgent: onMoveAgent
+            )
+        )
         .modifier(HomeSidebarTagReorderModifier(tagID: tagID, onMoveTag: onMoveTag))
     }
 
@@ -1967,72 +2670,6 @@ struct MainView: View {
 
     private func t(_ key: String, _ arguments: CVarArg...) -> String {
         L10n.string(key, locale: locale, arguments: arguments)
-    }
-
-    private func toastBanner(_ toast: ToastState) -> some View {
-        HStack(spacing: 10) {
-            if toast.style == .loading {
-                ProgressView()
-                    .controlSize(.small)
-            }
-            Text(toast.message)
-                .font(.system(size: 12, weight: .semibold))
-                .lineLimit(2)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(toastBackground(toast.style))
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .stroke(toastBorder(toast.style), lineWidth: 1)
-        )
-        .foregroundStyle(toastForeground(toast.style))
-    }
-
-    private func toastBackground(_ style: ToastStyle) -> Color {
-        switch style {
-        case .loading:
-            return AppTheme.surface(for: theme)
-        case .success:
-            return theme == .dark
-                ? Color(red: 20.0 / 255.0, green: 83.0 / 255.0, blue: 45.0 / 255.0)
-                : Color(red: 220.0 / 255.0, green: 252.0 / 255.0, blue: 231.0 / 255.0)
-        case .neutral:
-            return AppTheme.surface(for: theme)
-        case .error:
-            return theme == .dark
-                ? Color(red: 127.0 / 255.0, green: 29.0 / 255.0, blue: 29.0 / 255.0)
-                : Color(red: 254.0 / 255.0, green: 242.0 / 255.0, blue: 242.0 / 255.0)
-        }
-    }
-
-    private func toastBorder(_ style: ToastStyle) -> Color {
-        switch style {
-        case .loading:
-            return AppTheme.border(for: theme).opacity(theme == .dark ? 0.55 : 0.45)
-        case .success:
-            return theme == .dark
-                ? Color(red: 74.0 / 255.0, green: 222.0 / 255.0, blue: 128.0 / 255.0).opacity(0.26)
-                : Color(red: 34.0 / 255.0, green: 197.0 / 255.0, blue: 94.0 / 255.0).opacity(0.18)
-        case .neutral:
-            return AppTheme.border(for: theme).opacity(theme == .dark ? 0.48 : 0.38)
-        case .error:
-            return theme == .dark
-                ? Color(red: 252.0 / 255.0, green: 165.0 / 255.0, blue: 165.0 / 255.0).opacity(0.24)
-                : Color(red: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0).opacity(0.16)
-        }
-    }
-
-    private func toastForeground(_ style: ToastStyle) -> Color {
-        switch style {
-        case .success:
-            return theme == .dark
-                ? Color(red: 220.0 / 255.0, green: 252.0 / 255.0, blue: 231.0 / 255.0)
-                : Color(red: 22.0 / 255.0, green: 101.0 / 255.0, blue: 52.0 / 255.0)
-        case .loading, .neutral, .error:
-            return AppTheme.textPrimary(for: theme)
-        }
     }
 
     @ViewBuilder
@@ -2150,7 +2787,7 @@ extension MainView {
     nonisolated static let homeGridHorizontalPadding: CGFloat = 32
     static let homeProjectPillHeight: CGFloat = 28
     static let homeFilterPillHeight: CGFloat = 28
-    static let homeProjectScopeRefreshButtonSize: CGFloat = homeProjectPillHeight
+    static let homeProjectScopeRefreshButtonSize: CGFloat = 24
     static let homeProjectPillCornerRadius: CGFloat = 8
     static let homeFilterPillCornerRadius: CGFloat = 8
     static let homeLeadingFixedButtonsAreCentered = true
@@ -2204,7 +2841,6 @@ extension MainView {
         let titles = [
             L10n.string("import.mode.recommended", locale: locale),
             L10n.string("import.mode.local_scan", locale: locale),
-            L10n.string("import.local.button", locale: locale),
         ]
         return titles.reduce(CGFloat(0)) { total, title in
             total
@@ -2256,12 +2892,14 @@ extension MainView {
 
     nonisolated static func fixedHomeMainHeaderControlsWidth(
         reservedHorizontalPadding: CGFloat,
-        includesSidebarToggle: Bool
+        includesSidebarToggle: Bool,
+        includesUpdateIndicator: Bool = false
     ) -> CGFloat {
         let toggleWidth = includesSidebarToggle ? homeSidebarToggleButtonSize : 0
-        let spacingCount: CGFloat = includesSidebarToggle ? 8 : 7
+        let buttonCount: CGFloat = includesUpdateIndicator ? 6 : 5
+        let spacingCount: CGFloat = (includesSidebarToggle ? 8 : 7) + (includesUpdateIndicator ? 1 : 0)
         let itemSpacing = homeMainHeaderItemSpacing(includesSidebarToggle: includesSidebarToggle)
-        return (toolbarButtonSize * 5)
+        return (toolbarButtonSize * buttonCount)
             + toggleWidth
             + homeMainHeaderBrandWidth
             + reservedHorizontalPadding
@@ -2275,11 +2913,13 @@ extension MainView {
     nonisolated static func homeMainHeaderSearchWidth(
         forMainColumnWidth mainColumnWidth: CGFloat,
         reservedHorizontalPadding: CGFloat,
-        includesSidebarToggle: Bool
+        includesSidebarToggle: Bool,
+        includesUpdateIndicator: Bool = false
     ) -> CGFloat {
         let fixedControlsWidth = fixedHomeMainHeaderControlsWidth(
             reservedHorizontalPadding: reservedHorizontalPadding,
-            includesSidebarToggle: includesSidebarToggle
+            includesSidebarToggle: includesSidebarToggle,
+            includesUpdateIndicator: includesUpdateIndicator
         )
         let availableWidth = mainColumnWidth - fixedControlsWidth
         if availableWidth >= homeMainHeaderMinimumSearchFieldWidth {
@@ -2303,7 +2943,7 @@ extension MainView {
         let sidebarWidth = isSidebarVisible
             ? (width <= 760 ? homeSidebarNarrowWidth : homeSidebarRegularWidth)
             : 0
-        return max(304, width - sidebarWidth - homeGridHorizontalPadding)
+        return max(0, width - sidebarWidth - homeGridHorizontalPadding)
     }
 
     nonisolated static func homeGridColumnCount(
@@ -2322,15 +2962,421 @@ extension MainView {
         forWindowWidth width: CGFloat,
         isSidebarVisible: Bool
     ) -> CGFloat {
+        let availableWidth = homeGridAvailableWidth(
+            forWindowWidth: width,
+            isSidebarVisible: isSidebarVisible
+        )
         let columnCount = homeGridColumnCount(
             forWindowWidth: width,
             isSidebarVisible: isSidebarVisible
         )
         let columns = CGFloat(columnCount)
         let spacing = CGFloat(max(columnCount - 1, 0)) * 14
-        return 304 * columns + spacing
+        let gridWidth = 304 * columns + spacing
+        return availableWidth > 0 ? min(availableWidth, gridWidth) : gridWidth
     }
 
+}
+
+private struct MainToastOverlayView: View {
+    let viewModel: MainViewModel
+    let theme: DesktopThemeMode
+
+    var body: some View {
+        Group {
+            if let toast = viewModel.toast {
+                MainToastBannerView(toast: toast, theme: theme)
+                    .padding(.top, 16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .onTapGesture {
+                        viewModel.dismissToast()
+                    }
+            }
+        }
+        .task(id: viewModel.toast?.id) {
+            guard let toast = viewModel.toast, toast.style != .loading else { return }
+            let toastId = toast.id
+            try? await Task.sleep(for: .seconds(2))
+            viewModel.dismissToast(id: toastId)
+        }
+    }
+}
+
+private struct MainToastBannerView: View {
+    let toast: ToastState
+    let theme: DesktopThemeMode
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if toast.style == .loading {
+                ProgressView()
+                    .controlSize(.small)
+            }
+            Text(toast.message)
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(2)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(toastBackground(toast.style))
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(toastBorder(toast.style), lineWidth: 1)
+        )
+        .foregroundStyle(toastForeground(toast.style))
+    }
+
+    private func toastBackground(_ style: ToastStyle) -> Color {
+        switch style {
+        case .loading:
+            return AppTheme.surface(for: theme)
+        case .success:
+            return theme == .dark
+                ? Color(red: 20.0 / 255.0, green: 83.0 / 255.0, blue: 45.0 / 255.0)
+                : Color(red: 220.0 / 255.0, green: 252.0 / 255.0, blue: 231.0 / 255.0)
+        case .neutral:
+            return AppTheme.surface(for: theme)
+        case .error:
+            return theme == .dark
+                ? Color(red: 127.0 / 255.0, green: 29.0 / 255.0, blue: 29.0 / 255.0)
+                : Color(red: 254.0 / 255.0, green: 242.0 / 255.0, blue: 242.0 / 255.0)
+        }
+    }
+
+    private func toastBorder(_ style: ToastStyle) -> Color {
+        switch style {
+        case .loading:
+            return AppTheme.border(for: theme).opacity(theme == .dark ? 0.55 : 0.45)
+        case .success:
+            return theme == .dark
+                ? Color(red: 74.0 / 255.0, green: 222.0 / 255.0, blue: 128.0 / 255.0).opacity(0.26)
+                : Color(red: 34.0 / 255.0, green: 197.0 / 255.0, blue: 94.0 / 255.0).opacity(0.18)
+        case .neutral:
+            return AppTheme.border(for: theme).opacity(theme == .dark ? 0.48 : 0.38)
+        case .error:
+            return theme == .dark
+                ? Color(red: 252.0 / 255.0, green: 165.0 / 255.0, blue: 165.0 / 255.0).opacity(0.24)
+                : Color(red: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0).opacity(0.16)
+        }
+    }
+
+    private func toastForeground(_ style: ToastStyle) -> Color {
+        switch style {
+        case .success:
+            return theme == .dark
+                ? Color(red: 220.0 / 255.0, green: 252.0 / 255.0, blue: 231.0 / 255.0)
+                : Color(red: 22.0 / 255.0, green: 101.0 / 255.0, blue: 52.0 / 255.0)
+        case .loading, .neutral, .error:
+            return AppTheme.textPrimary(for: theme)
+        }
+    }
+}
+
+private struct HomeProjectScopeRowView: View {
+    let title: String
+    let projectId: String?
+    let projectPath: String?
+    let isUnavailable: Bool
+    let hasDriftWarning: Bool
+    let count: Int?
+    let isSelected: Bool
+    let theme: DesktopThemeMode
+    let accent: DesktopAccentColor
+    let locale: Locale
+    let action: () -> Void
+    let onEdit: (() -> Void)?
+    let onReveal: (() -> Void)?
+    let onForget: (() -> Void)?
+
+    @State private var isHovered = false
+
+    private func t(_ key: String) -> String {
+        L10n.string(key, locale: locale)
+    }
+
+    private var showsHoverMenu: Bool {
+        projectId != nil && (isUnavailable || isHovered)
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 6) {
+            Button {
+                guard !isUnavailable else { return }
+                action()
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(
+                            isUnavailable
+                                ? AppTheme.textMuted(for: theme)
+                                : AppTheme.textPrimary(for: theme)
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if let projectPath {
+                        Text(projectPath)
+                            .font(.system(size: 10, weight: .regular))
+                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    if isUnavailable {
+                        Text(t("project_scope.unavailable"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(AppTheme.textMuted(for: theme))
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isUnavailable)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if hasDriftWarning {
+                Circle()
+                    .fill(AppTheme.statusWarning(for: theme))
+                    .frame(width: 6, height: 6)
+                    .help(t("project_scope.bar.badge.needs_sync"))
+            }
+
+            trailingSlot
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 2)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(isUnavailable ? 0.62 : 1.0)
+        .desktopMotionChip(
+            kind: .pill,
+            theme: theme,
+            accent: accent,
+            isEnabled: !isUnavailable,
+            isSelected: isSelected && !isUnavailable
+        )
+        .background(
+            MainView.projectScopePillBackground(
+                isSelected: isSelected && !isUnavailable,
+                accent: accent,
+                theme: theme
+            )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(
+                    isSelected && !isUnavailable ? AppTheme.brand(for: accent, in: theme).opacity(0.35) : Color.clear,
+                    lineWidth: 0.5
+                )
+        }
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .contextMenu {
+            if let onEdit {
+                Button(t("project_scope.menu.edit"), action: onEdit)
+            }
+            if let onReveal, !isUnavailable {
+                Button(t("project_scope.menu.reveal"), action: onReveal)
+            }
+            if projectId != nil, let onForget {
+                Button(t("project_scope.forget"), role: .destructive, action: onForget)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var trailingSlot: some View {
+        ZStack(alignment: .trailing) {
+            if let count {
+                Text("\(count)")
+                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .foregroundStyle(AppTheme.textMuted(for: theme))
+                    .lineLimit(1)
+                    .padding(.trailing, 6)
+                    .frame(minWidth: 24, minHeight: 24, alignment: .trailing)
+                    .opacity(showsHoverMenu ? 0 : 1)
+                    .allowsHitTesting(false)
+            }
+
+            if projectId != nil {
+                Menu {
+                    if let onEdit {
+                        Button {
+                            onEdit()
+                        } label: {
+                            Label(t("project_scope.menu.edit"), systemImage: "pencil")
+                        }
+                    }
+                    if let onReveal {
+                        Button {
+                            onReveal()
+                        } label: {
+                            Label(t("project_scope.menu.reveal"), systemImage: "arrow.up.forward.square")
+                        }
+                        .disabled(isUnavailable)
+                    }
+                    if let onForget {
+                        Divider()
+                        Button(role: .destructive) {
+                            onForget()
+                        } label: {
+                            Label(t("project_scope.forget"), systemImage: "trash")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(
+                            isHovered
+                                ? AppTheme.textPrimary(for: theme)
+                                : AppTheme.textMuted(for: theme)
+                        )
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .tint(AppTheme.textMuted(for: theme))
+                .frame(width: 24, height: 24)
+                .opacity(showsHoverMenu ? 1 : 0)
+                .allowsHitTesting(showsHoverMenu)
+                .help(t("project_scope.menu.more"))
+                .accessibilityLabel(t("project_scope.menu.more"))
+            }
+        }
+        .frame(minWidth: 24, minHeight: 24, alignment: .trailing)
+    }
+}
+
+private struct HomeProjectScopeRefreshButtonView: View {
+    let viewModel: MainViewModel
+    let theme: DesktopThemeMode
+    let accent: DesktopAccentColor
+    let onRefresh: () async -> Void
+
+    @State private var rotation: Double = 0
+
+    var body: some View {
+        let isRefreshing = viewModel.isRefreshing
+        Button {
+            Task {
+                await onRefresh()
+            }
+        } label: {
+            Group {
+                if let image = ActionIcon.update.image(size: 12) {
+                    Image(nsImage: image)
+                        .renderingMode(.template)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: 12, height: 12)
+                } else {
+                    Color.clear.frame(width: 12, height: 12)
+                }
+            }
+            .foregroundStyle(AppTheme.textMuted(for: theme))
+            .rotationEffect(.degrees(rotation))
+            .frame(width: MainView.homeProjectScopeRefreshButtonSize, height: MainView.homeProjectScopeRefreshButtonSize)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .desktopMotionButton(kind: .icon, theme: theme, accent: accent, isEnabled: !isRefreshing)
+        .disabled(isRefreshing)
+        .opacity(isRefreshing ? 0.62 : 1.0)
+        .background(
+            isRefreshing
+                ? AppTheme.brand(for: accent, in: theme).opacity(theme == .dark ? 0.24 : 0.18)
+                : Color.clear
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(
+                    isRefreshing ? AppTheme.brand(for: accent, in: theme).opacity(0.35) : Color.clear,
+                    lineWidth: 0.5
+                )
+        }
+        .onChange(of: isRefreshing) { _, refreshing in
+            if refreshing {
+                withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
+                    rotation = 360
+                }
+            } else {
+                withAnimation(.easeInOut(duration: 0.28)) {
+                    rotation = 0
+                }
+            }
+        }
+    }
+}
+
+private struct ImportSearchPromptRotatorView: View {
+    let importScreenState: ImportScreenState
+    let locale: Locale
+    let accent: DesktopAccentColor
+    let theme: DesktopThemeMode
+
+    private var prompts: [MainView.ImportSearchPrompt] {
+        MainView.importSearchPrompts(locale: locale)
+    }
+
+    private var activePrompt: MainView.ImportSearchPrompt {
+        guard !prompts.isEmpty else {
+            return MainView.ImportSearchPrompt(leadingText: "", fixedText: "", trailingText: "")
+        }
+        return prompts[importScreenState.placeholderIndex % prompts.count]
+    }
+
+    var body: some View {
+        let prompt = activePrompt
+        HStack(spacing: 0) {
+            ZStack {
+                Text(prompt.leadingText)
+                    .id("leading-\(prompt.id)")
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .bottom).combined(with: .opacity),
+                        removal: .move(edge: .top).combined(with: .opacity)
+                    ))
+            }
+            .foregroundStyle(AppTheme.importSearchPromptText(for: accent, in: theme))
+            .frame(width: MainView.importPromptLeadingWidth(for: locale), alignment: .center)
+            Text(prompt.fixedText)
+                .foregroundStyle(AppTheme.importSearchPromptFixedText(for: theme))
+            ZStack {
+                Text(prompt.trailingText)
+                    .id("trailing-\(prompt.id)")
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .bottom).combined(with: .opacity),
+                        removal: .move(edge: .top).combined(with: .opacity)
+                    ))
+            }
+            .foregroundStyle(AppTheme.importSearchPromptText(for: accent, in: theme))
+            .frame(width: MainView.importPromptTrailingWidth(for: locale), alignment: .center)
+        }
+        .task(id: locale.identifier) {
+            let count = prompts.count
+            guard count > 1 else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2.2))
+                guard !Task.isCancelled else { break }
+                await MainActor.run {
+                    withAnimation(.easeInOut(duration: 0.28)) {
+                        importScreenState.placeholderIndex = (importScreenState.placeholderIndex + 1) % count
+                    }
+                }
+            }
+        }
+    }
 }
 
 private struct LayoutMetrics {
@@ -2341,16 +3387,9 @@ private struct LayoutMetrics {
     }
 
     var gridColumnCount: Int {
-        if width > 1120 {
-            return 4
-        }
-        if width > 860 {
-            return 3
-        }
-        if width > 620 {
-            return 2
-        }
-        return 1
+        let availableWidth = max(0, width - 32)
+        let columns = Int((availableWidth + 14) / (304 + 14))
+        return min(4, max(1, columns))
     }
 
     var detailStacks: Bool {
@@ -2362,10 +3401,11 @@ private struct LayoutMetrics {
     }
 
     var gridFrameWidth: CGFloat {
+        let availableWidth = max(0, width - 32)
         let columns = CGFloat(gridColumnCount)
         let spacing = CGFloat(max(gridColumnCount - 1, 0)) * 14
-        let available = max(304, width - 32 - spacing)
-        return min(1260, max(304 * columns + spacing, available))
+        let gridWidth = 304 * columns + spacing
+        return availableWidth > 0 ? min(availableWidth, gridWidth) : gridWidth
     }
 
     var homeSidebarWidth: CGFloat {

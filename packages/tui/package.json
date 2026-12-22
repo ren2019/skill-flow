@@ -1,6 +1,6 @@
 {
   "name": "@skill-flow/tui",
-  "version": "1.6.7",
+  "version": "1.8.2",
   "type": "module",
   "private": true,
   "main": "dist/add-flow.js",
@@ -13,15 +13,15 @@
     "test:watch": "vitest --passWithNoTests"
   },
   "dependencies": {
-    "@skill-flow/domain": "1.6.7",
-    "@skill-flow/integration": "1.6.7",
-    "@skill-flow/query": "1.6.7",
-    "ink": "^6.8.0",
-    "react": "^19.2.0"
+    "@skill-flow/domain": "1.8.2",
+    "@skill-flow/integration": "1.8.2",
+    "@skill-flow/query": "1.8.2",
+    "ink": "^8.0.0",
+    "react": "^19.3.0"
   },
   "devDependencies": {
     "@types/node": "^25.5.0",
-    "@types/react": "^19.2.14",
+    "@types/react": "^19.3.0",
     "typescript": "^5.9.3",
     "vitest": "^4.1.0"
   }

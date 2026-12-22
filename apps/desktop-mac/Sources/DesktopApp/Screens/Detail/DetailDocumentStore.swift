@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 @MainActor
@@ -7,6 +8,7 @@ final class DetailDocumentStore {
         let metadata: [MetadataEntry]
         let content: String
         let renderCacheKey: String
+        let contentHash: String
     }
 
     private struct InFlightLoad {
@@ -72,6 +74,18 @@ final class DetailDocumentStore {
         loadCountsByPath[path, default: 0]
     }
 
+    func readRawDocument(at path: String) throws -> (content: String, contentHash: String) {
+        let content = try fileReader(path)
+        let hash = SHA256.hash(data: Data(content.utf8))
+            .compactMap { String(format: "%02x", $0) }
+            .joined()
+        return (content, hash)
+    }
+
+    func invalidate(renderCacheKey: String) {
+        cache.removeValue(forKey: renderCacheKey)
+    }
+
     nonisolated private static func defaultFileReader(path: String) throws -> String {
         try String(contentsOfFile: path, encoding: .utf8)
     }
@@ -113,13 +127,23 @@ final class DetailDocumentStore {
                 try Task.checkCancellation()
                 let raw = try readRawDocument(fileReader: fileReader, descriptor: descriptor)
                 try Task.checkCancellation()
+                if Self.isYAMLDocumentPath(descriptor.path) {
+                    return LoadedDocument(
+                        id: descriptor.id,
+                        metadata: [],
+                        content: Self.yamlFencedContent(raw),
+                        renderCacheKey: descriptor.renderCacheKey,
+                        contentHash: Self.hash(raw)
+                    )
+                }
                 let parsed = DetailDocumentParser.parse(raw)
                 try Task.checkCancellation()
                 return LoadedDocument(
                     id: descriptor.id,
                     metadata: parsed.metadata,
                     content: parsed.body,
-                    renderCacheKey: descriptor.renderCacheKey
+                    renderCacheKey: descriptor.renderCacheKey,
+                    contentHash: Self.hash(raw)
                 )
             }
 
@@ -129,6 +153,31 @@ final class DetailDocumentStore {
             group.cancelAll()
             return loaded
         }
+    }
+
+    nonisolated private static func hash(_ content: String) -> String {
+        SHA256.hash(data: Data(content.utf8)).compactMap { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated private static func isYAMLDocumentPath(_ path: String) -> Bool {
+        let lowercased = path.lowercased()
+        return lowercased.hasSuffix(".yaml") || lowercased.hasSuffix(".yml")
+    }
+
+    nonisolated private static func yamlFencedContent(_ raw: String) -> String {
+        var longestBacktickRun = 0
+        var currentBacktickRun = 0
+        for character in raw {
+            if character == "`" {
+                currentBacktickRun += 1
+                longestBacktickRun = max(longestBacktickRun, currentBacktickRun)
+            } else {
+                currentBacktickRun = 0
+            }
+        }
+        let fence = String(repeating: "`", count: max(3, longestBacktickRun + 1))
+        let body = raw.trimmingCharacters(in: .newlines)
+        return "\(fence)yaml\n\(body)\n\(fence)"
     }
 
     nonisolated private static func readRawDocument(

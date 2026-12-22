@@ -18,6 +18,7 @@ import {
 } from "@skill-flow/integration/utils/naming";
 import { hashDirectory, isPathInside } from "@skill-flow/integration/utils/fs";
 import { fail, ok } from "@skill-flow/integration/utils/result";
+import { parseSkillFrontmatter } from "./skill-frontmatter.js";
 
 export class DeploymentPlanner {
   private readonly detectionByTarget = new Map<
@@ -29,6 +30,7 @@ export class DeploymentPlanner {
     private readonly adapters: ChannelAdapter[],
     private readonly projectedLinkNamesByTarget: ReadonlyMap<ChannelAdapter["target"], ReadonlyMap<string, string>> = new Map(),
     private readonly protectedExternalPaths: readonly string[] = [],
+    private readonly routerDirectLeafIdsByTarget: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
   ) {}
 
   async planForSource(
@@ -44,12 +46,14 @@ export class DeploymentPlanner {
       });
     }
 
+    const realpathCache = new Map<string, Promise<string>>();
     const binding = manifest.bindings[sourceId];
     const sourceLeafs = this.resolveSourceLeafs(sourceLock.leafIds, lockFile);
-    const activeProjections = lockFile.projections.filter(
-      (projection) => projection.status === "active",
+    const activeProjectionsByPhysicalPath = await this.getActiveProjectionsByPhysicalPath(
+      lockFile.projections,
+      realpathCache,
     );
-    const previousProjections = activeProjections.filter(
+    const previousProjections = lockFile.projections.filter(
       (projection) => projection.sourceId === sourceId && projection.status === "active",
     );
     const source = manifest.sources.find((item) => item.id === sourceId);
@@ -68,7 +72,8 @@ export class DeploymentPlanner {
         desiredLeafIds,
         sourceLeafs,
         previousProjections,
-        activeProjections,
+        activeProjectionsByPhysicalPath,
+        realpathCache,
         {
           id: sourceId,
           displayName: source?.displayName ?? sourceId,
@@ -133,20 +138,26 @@ export class DeploymentPlanner {
     desiredLeafIds: Set<SkillLeafId>,
     sourceLeafs: LeafRecord[],
     previousProjections: ProjectionRecord[],
-    activeProjections: ProjectionRecord[],
+    activeProjectionsByPhysicalPath: ReadonlyMap<string, ProjectionRecord[]>,
+    realpathCache: Map<string, Promise<string>>,
     sourceRef: { id: string; displayName: string; author?: string | undefined },
   ): Promise<DeploymentPlan> {
     const actions: DeploymentAction[] = [];
     const warnings: Warning[] = [];
-    const desiredLeafs = sourceLeafs.filter((leaf) => desiredLeafIds.has(leaf.id));
+    const directLeafIds = this.routerDirectLeafIdsByTarget.get(adapter.target);
+    const desiredLeafs = sourceLeafs.filter((leaf) =>
+      desiredLeafIds.has(leaf.id) && (!directLeafIds || directLeafIds.has(leaf.id))
+    );
+    const desiredLeafIdSet = new Set(desiredLeafs.map((leaf) => leaf.id));
     const projectionsForTarget = previousProjections.filter(
       (projection) => projection.target === adapter.target,
     );
     const previousByLeafId = new Map(
       projectionsForTarget.map((projection) => [projection.leafId, projection]),
     );
+    const availableLeafIds = new Set(sourceLeafs.map((leaf) => leaf.id));
     const missingDesiredLeafIds = [...desiredLeafIds].filter(
-      (leafId) => !desiredLeafs.some((leaf) => leaf.id === leafId),
+      (leafId) => !availableLeafIds.has(leafId),
     );
 
     for (const missingLeafId of missingDesiredLeafIds) {
@@ -159,6 +170,10 @@ export class DeploymentPlanner {
         actions.push(this.removeAction(sourceId, existing, "Selected leaf no longer exists in source inventory."));
       }
     }
+
+    const resolvedTargetRootPath = desiredLeafs.length > 0
+      ? await this.resolveCachedRealpath(rootPath, realpathCache)
+      : path.resolve(rootPath);
 
     for (const leaf of desiredLeafs) {
       const existing = previousByLeafId.get(leaf.id);
@@ -175,7 +190,6 @@ export class DeploymentPlanner {
       const preferredTargetPath =
         targetPathCandidates[0]?.targetPath ?? adapter.resolveTargetPath(rootPath, leaf.linkName);
       const targetRootPath = rootPath;
-      const resolvedTargetRootPath = await fs.realpath(rootPath).catch(() => path.resolve(rootPath));
       const namedExternalPath = this.protectedExternalPaths.find((externalPath) =>
         path.dirname(externalPath) === resolvedTargetRootPath && path.basename(externalPath) === leaf.linkName,
       );
@@ -260,7 +274,8 @@ export class DeploymentPlanner {
           sourceId,
           adapter.target,
           adapter.strategy,
-          activeProjections,
+          activeProjectionsByPhysicalPath,
+          realpathCache,
         );
 
         if (
@@ -281,7 +296,8 @@ export class DeploymentPlanner {
             const relocationTargetPath = await this.resolveExternalRelocationTargetPath(
               preferredTargetPath,
               rootPath,
-              activeProjections,
+              activeProjectionsByPhysicalPath,
+              realpathCache,
             );
             if (relocationTargetPath) {
               chosenCandidate = {
@@ -306,7 +322,8 @@ export class DeploymentPlanner {
         const relocationTargetPath = await this.resolveExternalRelocationTargetPath(
           preferredTargetPath,
           rootPath,
-          activeProjections,
+          activeProjectionsByPhysicalPath,
+          realpathCache,
         );
         if (relocationTargetPath) {
           chosenCandidate = {
@@ -380,7 +397,7 @@ export class DeploymentPlanner {
     }
 
     for (const projection of projectionsForTarget) {
-      if (desiredLeafIds.has(projection.leafId)) {
+      if (desiredLeafIdSet.has(projection.leafId)) {
         continue;
       }
 
@@ -422,7 +439,8 @@ export class DeploymentPlanner {
     sourceId: string,
     target: ChannelAdapter["target"],
     strategy: ChannelAdapter["strategy"],
-    activeProjections: ProjectionRecord[],
+    activeProjectionsByPhysicalPath: ReadonlyMap<string, ProjectionRecord[]>,
+    realpathCache: Map<string, Promise<string>>,
   ): Promise<{
     exists: boolean;
     matchesExpected: boolean;
@@ -434,7 +452,8 @@ export class DeploymentPlanner {
   }> {
     const activeOwners = await this.findActiveProjectionOwners(
       targetPath,
-      activeProjections,
+      activeProjectionsByPhysicalPath,
+      realpathCache,
     );
     const blockingManagedProjection = activeOwners.find(
       (projection) => !this.matchesProjectionSourceLeaf(projection, sourceId, leaf.id),
@@ -453,11 +472,11 @@ export class DeploymentPlanner {
       if (stats.isSymbolicLink()) {
         const linked = await fs.readlink(targetPath);
         const resolved = path.resolve(path.dirname(targetPath), linked);
-        const matchesExpected = resolved === expectedSourcePath;
+        const matchesExpected = strategy === "symlink" && resolved === expectedSourcePath;
         return {
           exists: true,
           matchesExpected,
-          foreign: !matchesExpected,
+          foreign: !matchesExpected && !managedProjection,
           managedBySkillFlow: Boolean(managedProjection),
           ...(managedProjection ? { managedProjection } : {}),
           ...(await this.buildExternalIdentityState(targetPath, leaf, managedProjection)),
@@ -530,58 +549,9 @@ export class DeploymentPlanner {
   private async readSkillIdentity(targetPath: string) {
     try {
       const raw = await fs.readFile(path.join(targetPath, "SKILL.md"), "utf8");
-      const lines = raw.split(/\r?\n/);
-      if (lines[0]?.trim() !== "---") {
-        return undefined;
-      }
-
-      const data: Record<string, string> = {};
-      let index = 1;
-      while (index < lines.length) {
-        const line = lines[index] ?? "";
-        if (line.trim() === "---") {
-          break;
-        }
-
-        const pair = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
-        if (!pair) {
-          index += 1;
-          continue;
-        }
-
-        const key = pair[1];
-        const rest = pair[2];
-        if (!key || rest === undefined) {
-          index += 1;
-          continue;
-        }
-
-        if (rest === "|" || rest === ">") {
-          const blockLines: string[] = [];
-          index += 1;
-          while (index < lines.length) {
-            const blockLine = lines[index] ?? "";
-            if (blockLine.length === 0) {
-              blockLines.push("");
-              index += 1;
-              continue;
-            }
-            if (!blockLine.startsWith("  ")) {
-              break;
-            }
-            blockLines.push(blockLine.slice(2));
-            index += 1;
-          }
-          data[key] = blockLines.join("\n").trim();
-          continue;
-        }
-
-        data[key] = rest.trim();
-        index += 1;
-      }
-
-      const name = data.name?.trim();
-      const description = data.description?.trim();
+      const parsed = parseSkillFrontmatter(raw);
+      const name = parsed?.data.name?.trim();
+      const description = parsed?.data.description?.trim();
       if (!name || !description) {
         return undefined;
       }
@@ -594,7 +564,8 @@ export class DeploymentPlanner {
   private async resolveExternalRelocationTargetPath(
     preferredTargetPath: string,
     rootPath: string,
-    activeProjections: ProjectionRecord[],
+    activeProjectionsByPhysicalPath: ReadonlyMap<string, ProjectionRecord[]>,
+    realpathCache: Map<string, Promise<string>>,
   ): Promise<string | undefined> {
     const currentLinkName = path.basename(preferredTargetPath);
     for (const relocationLinkName of this.buildExternalRelocationLinkNames(currentLinkName)) {
@@ -602,7 +573,7 @@ export class DeploymentPlanner {
       if (!isPathInside(rootPath, relocationTargetPath)) {
         continue;
       }
-      if (await this.isExistingOrManagedTargetPath(relocationTargetPath, activeProjections)) {
+      if (await this.isExistingOrManagedTargetPath(relocationTargetPath, activeProjectionsByPhysicalPath, realpathCache)) {
         continue;
       }
 
@@ -620,9 +591,10 @@ export class DeploymentPlanner {
 
   private async isExistingOrManagedTargetPath(
     targetPath: string,
-    activeProjections: ProjectionRecord[],
+    activeProjectionsByPhysicalPath: ReadonlyMap<string, ProjectionRecord[]>,
+    realpathCache: Map<string, Promise<string>>,
   ): Promise<boolean> {
-    if ((await this.findActiveProjectionOwners(targetPath, activeProjections)).length > 0) {
+    if ((await this.findActiveProjectionOwners(targetPath, activeProjectionsByPhysicalPath, realpathCache)).length > 0) {
       return true;
     }
 
@@ -634,25 +606,56 @@ export class DeploymentPlanner {
     }
   }
 
-  private async findActiveProjectionOwners(
-    targetPath: string,
-    activeProjections: ProjectionRecord[],
-  ): Promise<ProjectionRecord[]> {
-    const expectedPath = await this.resolvePhysicalTargetPath(targetPath);
-    const owners: ProjectionRecord[] = [];
-    for (const projection of activeProjections) {
-      const projectionPath = await this.resolvePhysicalTargetPath(projection.targetPath);
-      if (projectionPath === expectedPath) {
-        owners.push(projection);
+  private async getActiveProjectionsByPhysicalPath(
+    projections: ProjectionRecord[],
+    realpathCache: Map<string, Promise<string>>,
+  ): Promise<Map<string, ProjectionRecord[]>> {
+    const index = new Map<string, ProjectionRecord[]>();
+    const active = projections.filter((projection) => projection.status === "active");
+    const physicalPaths = await Promise.all(
+      active.map((projection) => this.resolvePhysicalTargetPath(projection.targetPath, realpathCache)),
+    );
+    for (let i = 0; i < active.length; i++) {
+      const physicalPath = physicalPaths[i]!;
+      const list = index.get(physicalPath);
+      if (list) {
+        list.push(active[i]!);
+      } else {
+        index.set(physicalPath, [active[i]!]);
       }
     }
-    return owners;
+    return index;
   }
 
-  private async resolvePhysicalTargetPath(targetPath: string): Promise<string> {
+  private async findActiveProjectionOwners(
+    targetPath: string,
+    activeProjectionsByPhysicalPath: ReadonlyMap<string, ProjectionRecord[]>,
+    realpathCache: Map<string, Promise<string>>,
+  ): Promise<ProjectionRecord[]> {
+    const expectedPath = await this.resolvePhysicalTargetPath(targetPath, realpathCache);
+    return activeProjectionsByPhysicalPath.get(expectedPath) ?? [];
+  }
+
+  private resolveCachedRealpath(
+    dirPath: string,
+    realpathCache: Map<string, Promise<string>>,
+  ): Promise<string> {
+    const resolved = path.resolve(dirPath);
+    let cached = realpathCache.get(resolved);
+    if (!cached) {
+      cached = fs.realpath(resolved).catch(() => resolved);
+      realpathCache.set(resolved, cached);
+    }
+    return cached;
+  }
+
+  private async resolvePhysicalTargetPath(
+    targetPath: string,
+    realpathCache: Map<string, Promise<string>>,
+  ): Promise<string> {
     const resolvedPath = path.resolve(targetPath);
     const parentPath = path.dirname(resolvedPath);
-    const physicalParentPath = await fs.realpath(parentPath).catch(() => path.resolve(parentPath));
+    const physicalParentPath = await this.resolveCachedRealpath(parentPath, realpathCache);
     return path.join(physicalParentPath, path.basename(resolvedPath));
   }
 

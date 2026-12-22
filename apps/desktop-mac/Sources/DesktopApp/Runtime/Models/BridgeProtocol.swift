@@ -2,10 +2,13 @@ import Foundation
 
 enum BridgeCommand: String, Codable, Sendable, CaseIterable {
     case bootstrap
+    case scanExternalCandidates = "scan-external-candidates"
     case list
     case inspectStateMigration = "inspect-state-migration"
     case migrateState = "migrate-state"
     case inspect
+    case inspectRouter = "inspect-router"
+    case inspectSkillSecurity = "inspect-skill-security"
     case inspectEnrichment = "inspect-enrichment"
     case searchImportGroups = "search-import-groups"
     case scanLocalImportGroups = "scan-local-import-groups"
@@ -20,6 +23,7 @@ enum BridgeCommand: String, Codable, Sendable, CaseIterable {
     case restoreCollectionSources = "restore-collection-sources"
     case doctor
     case adoptExternalSource = "adopt-external-source"
+    case migrateExternalSkill = "migrate-external-skill"
     case configureExternalSource = "configure-external-source"
     case externalStatus = "external-status"
     case externalUpdate = "external-update"
@@ -27,9 +31,20 @@ enum BridgeCommand: String, Codable, Sendable, CaseIterable {
     case usageSnapshot = "usage-snapshot"
     case add
     case apply
+    case checkUpdates = "check-updates"
     case update
     case uninstall
+    case upsertProject = "upsert-project"
+    case forgetProject = "forget-project"
+    case selectProjectScope = "select-project-scope"
+    case projectScopeStatus = "project-scope-status"
+    case syncProjectScope = "sync-project-scope"
+    case setProjectSkillOverride = "set-project-skill-override"
+    case saveSkillDocument = "save-skill-document"
     case saveSettings = "save-settings"
+    case agentEffectiveView = "agent-effective-view"
+    case copyAgentConfiguration = "copy-agent-configuration"
+    case bulkSourceOperation = "bulk-source-operation"
 }
 
 enum BridgeHelperTerminationRole: Sendable, Equatable {
@@ -52,13 +67,26 @@ extension BridgeCommand {
         switch self {
         case .commitImportSource,
              .importSource,
-             .update:
+             .migrateExternalSkill,
+             .update,
+             .syncProjectScope,
+             .setProjectSkillOverride,
+             .copyAgentConfiguration,
+             .bulkSourceOperation:
+            return .durableMutation
+        case .saveSkillDocument:
             return .durableMutation
         case .prepareImportSource:
             return .preparation
         case .searchImportGroups,
              .scanLocalImportGroups,
-             .previewImportSource:
+             .inspectSkillSecurity,
+             .previewImportSource,
+             .checkUpdates:
+            return .disposableQuery
+        case .scanExternalCandidates:
+            return .disposableQuery
+        case .projectScopeStatus:
             return .disposableQuery
         default:
             return .unrelated
@@ -77,13 +105,17 @@ extension BridgeCommand {
              .importSource,
              .externalUpdate,
              .add,
+             .checkUpdates,
              .update:
             return true
         case .bootstrap,
+             .scanExternalCandidates,
              .list,
              .inspectStateMigration,
              .migrateState,
              .inspect,
+             .inspectRouter,
+             .inspectSkillSecurity,
              .inspectEnrichment,
              .createCollection,
              .mergeGroups,
@@ -92,13 +124,24 @@ extension BridgeCommand {
              .togglePin,
              .doctor,
              .adoptExternalSource,
+             .migrateExternalSkill,
              .configureExternalSource,
              .externalStatus,
              .refreshUsage,
              .usageSnapshot,
              .apply,
              .uninstall,
-             .saveSettings:
+             .upsertProject,
+             .forgetProject,
+             .selectProjectScope,
+             .projectScopeStatus,
+             .syncProjectScope,
+             .setProjectSkillOverride,
+             .saveSkillDocument,
+             .saveSettings,
+             .agentEffectiveView,
+             .copyAgentConfiguration,
+             .bulkSourceOperation:
             return false
         }
     }
@@ -118,6 +161,39 @@ struct BridgeRequest: Codable, Sendable {
     }
 }
 
+struct BridgeUpdateProgress: Decodable, Sendable {
+    enum Phase: String, Decodable, Sendable {
+        case checking, queued, updating, completed, unchanged, failed
+
+        var isTerminal: Bool {
+            switch self {
+            case .completed, .unchanged, .failed: true
+            case .checking, .queued, .updating: false
+            }
+        }
+    }
+
+    let protocolVersion: String
+    let requestId: String
+    let command: BridgeCommand
+    let sourceId: String
+    let phase: Phase
+}
+
+struct BridgeUpdateCheckProgress: Decodable, Sendable {
+    enum Phase: String, Decodable, Sendable {
+        case checking, preparing, completed, unchanged, failed
+    }
+
+    let protocolVersion: String
+    let requestId: String
+    let command: BridgeCommand
+    let sourceId: String
+    let phase: Phase
+}
+
+typealias UpdateProgressHandler = @MainActor @Sendable (BridgeUpdateProgress) -> Void
+
 struct BridgeIssue: Codable, Identifiable, Sendable {
     var id: String { "\(code):\(message)" }
     let code: String
@@ -132,6 +208,76 @@ struct BridgeResponse: Codable, Sendable {
     let data: AnyCodable?
     let warnings: [BridgeIssue]
     let errors: [BridgeIssue]
+
+    /// Fast zero-exception JSON decoding using JSONSerialization instead of AnyCodable's
+    /// trial-and-error DecodingError path (10x–50x faster on large bootstrap/usage payloads).
+    static func decodeFast(from data: Data) throws -> BridgeResponse {
+        let raw = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        guard let dict = raw as? [String: Any],
+              let protocolVersion = dict["protocolVersion"] as? String,
+              let commandRaw = dict["command"] as? String,
+              let command = BridgeCommand(rawValue: commandRaw),
+              let okNumber = dict["ok"] as? NSNumber,
+              CFGetTypeID(okNumber) == CFBooleanGetTypeID() else {
+            return try JSONDecoder().decode(BridgeResponse.self, from: data)
+        }
+        let requestId = dict["requestId"] as? String
+        let warnings = parseIssues(dict["warnings"])
+        let errors = parseIssues(dict["errors"])
+        let payloadData: AnyCodable?
+        if let rawData = dict["data"], !(rawData is NSNull) {
+            payloadData = AnyCodable(normalizeJSONValue(rawData))
+        } else {
+            payloadData = nil
+        }
+        return BridgeResponse(
+            protocolVersion: protocolVersion,
+            requestId: requestId,
+            command: command,
+            ok: okNumber.boolValue,
+            data: payloadData,
+            warnings: warnings,
+            errors: errors
+        )
+    }
+
+    private static func parseIssues(_ raw: Any?) -> [BridgeIssue] {
+        guard let array = raw as? [[String: Any]] else { return [] }
+        return array.compactMap { entry in
+            guard let code = entry["code"] as? String,
+                  let message = entry["message"] as? String else { return nil }
+            return BridgeIssue(code: code, message: message)
+        }
+    }
+
+    private static func normalizeJSONValue(_ raw: Any) -> Any {
+        if let string = raw as? String {
+            return string
+        }
+        if let number = raw as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return number.boolValue
+            }
+            let doubleVal = number.doubleValue
+            if doubleVal.isFinite, floor(doubleVal) == doubleVal,
+               doubleVal >= Double(Int.min), doubleVal <= Double(Int.max) {
+                return number.intValue
+            }
+            return doubleVal
+        }
+        if let dict = raw as? [String: Any] {
+            var out: [String: Any] = [:]
+            out.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                out[k] = normalizeJSONValue(v)
+            }
+            return out
+        }
+        if let array = raw as? [Any] {
+            return array.map(normalizeJSONValue)
+        }
+        return raw
+    }
 }
 
 enum ProjectScopeSelection: Hashable, Codable, Sendable {

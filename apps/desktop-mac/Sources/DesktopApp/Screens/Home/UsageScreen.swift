@@ -14,7 +14,7 @@ struct UsageScreen: View {
     @State private var customTo = Date()
 
     var body: some View {
-        ScrollView {
+        ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
                 content
             }
@@ -23,6 +23,7 @@ struct UsageScreen: View {
             .frame(maxWidth: 1180, alignment: .topLeading)
             .frame(maxWidth: .infinity, alignment: .top)
         }
+        .scrollIndicators(.never)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(AppTheme.pageBackground(for: theme))
         .task {
@@ -890,47 +891,6 @@ struct UsageHeatmapGeometry {
     func frame(weekday: Int, hour: Int) -> CGRect {
         guard (0..<Self.weekdayCount).contains(weekday), (0..<columnCount).contains(hour) else { return .zero }
         return frames[(weekday * columnCount) + hour]
-    }
-}
-
-struct UsageHeatmapGridLayout: Layout {
-    let columnCount: Int
-    let cellSize: CGFloat
-    let columnSpacing: CGFloat
-    let rowSpacing: CGFloat
-
-    func sizeThatFits(
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) -> CGSize {
-        let width = (cellSize * CGFloat(columnCount)) + (columnSpacing * CGFloat(max(0, columnCount - 1)))
-        let height = (cellSize * CGFloat(UsageHeatmapGeometry.weekdayCount))
-            + (rowSpacing * CGFloat(UsageHeatmapGeometry.weekdayCount - 1))
-        return CGSize(width: width, height: height)
-    }
-
-    func placeSubviews(
-        in bounds: CGRect,
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) {
-        for (index, subview) in subviews.enumerated() {
-            let row = index / columnCount
-            let column = index % columnCount
-            let frame = CGRect(
-                x: bounds.minX + CGFloat(column) * (cellSize + columnSpacing),
-                y: bounds.minY + CGFloat(row) * (cellSize + rowSpacing),
-                width: cellSize,
-                height: cellSize
-            )
-            subview.place(
-                at: frame.origin,
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: frame.width, height: frame.height)
-            )
-        }
     }
 }
 

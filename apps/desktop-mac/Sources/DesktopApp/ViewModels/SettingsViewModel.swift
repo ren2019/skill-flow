@@ -5,19 +5,6 @@ import Observation
 @MainActor
 @Observable
 final class SettingsViewModel {
-    nonisolated static let latestReleasesURL = URL(string: "https://github.com/VintLin/skill-flow/releases/latest")!
-
-    enum UpdateStatus: Equatable {
-        case idle
-        case checking
-        case installing
-        case installerOpened
-        case upToDate
-        case updateAvailable
-        case runningNewerBuild
-        case failed
-    }
-
     struct AgentDisplayRow: Identifiable, Equatable {
         let targetId: String
         let title: String
@@ -26,6 +13,10 @@ final class SettingsViewModel {
         let projectPath: String?
         let isVisible: Bool
         let isBuiltIn: Bool
+        let strategy: String
+        let strategyOrigin: String
+        let isStrategyMutable: Bool
+        let copyWhy: String?
 
         var id: String { targetId }
     }
@@ -48,27 +39,62 @@ final class SettingsViewModel {
     nonisolated static let recentProjectScopesKey = "desktop.recentProjectScopes"
     nonisolated static let agentDisplayPreferencesKey = DesktopWorkspaceMemoryStore.agentDisplayPreferencesKey
     nonisolated static let customAgentsKey = "desktop.customAgents"
-
+    nonisolated static let skillUpdateEnabledKey = "desktop.skillUpdate.enabled"
+    nonisolated static let skillUpdateModeKey = "desktop.skillUpdate.mode"
+    nonisolated static let skillUpdateIntervalKey = "desktop.skillUpdate.intervalMinutes"
+    nonisolated static let skillRouterEnabledKey = "desktop.skillRouter.enabled"
+    nonisolated static let skillRouterNameKey = "desktop.skillRouter.name"
+    nonisolated static let skillRouterBudgetKey = "desktop.skillRouter.budget"
+    nonisolated static let targetStrategyOverridesKey = "desktop.targetStrategyOverrides"
     private let state: DesktopAppState
     private let store: DesktopSettingsStore
     private let commandFacade: (any DesktopSettingsCommanding)?
     private let cacheMaintenance: DesktopCacheMaintenance
-    private let updateChecker: any DesktopUpdateChecking
-    private let currentVersionProvider: () -> String
-    private let releaseURLOpener: (URL) -> Void
-    private let updateInstaller: (URL) async throws -> Void
-    private var hasPerformedBackgroundUpdateCheck = false
+    private let loginItemController: any DesktopLoginItemControlling
+    let updater: DesktopAppUpdater
 
-    private(set) var updateStatus: UpdateStatus = .idle
-    private(set) var currentVersion: String
-    private(set) var latestVersion: String?
-    var releaseURL: URL?
-    var installerURL: URL?
+    var updateSnapshot: AppUpdateSnapshot { updater.snapshot }
+    var currentVersion: String { updater.snapshot.currentVersion }
+
+    var skillUpdateEnabled: Bool {
+        get { state.settings.skillUpdateEnabled }
+        set { state.settings.skillUpdateEnabled = newValue; store.save(state.settings); syncSharedSettings() }
+    }
+
+    var skillUpdateMode: String {
+        get { state.settings.skillUpdateMode }
+        set { state.settings.skillUpdateMode = newValue; store.save(state.settings); syncSharedSettings() }
+    }
+
+    var skillUpdateIntervalMinutes: Int {
+        get { state.settings.skillUpdateIntervalMinutes }
+        set { state.settings.skillUpdateIntervalMinutes = newValue; store.save(state.settings); syncSharedSettings() }
+    }
+
+    var skillRouterEnabled: Bool {
+        get { state.settings.skillRouterEnabled }
+        set { state.settings.skillRouterEnabled = newValue; store.save(state.settings); syncSharedSettings() }
+    }
+
+    var skillRouterName: String {
+        get { state.settings.skillRouterName }
+        set { state.settings.skillRouterName = newValue; store.save(state.settings); syncSharedSettings() }
+    }
+
+    var skillRouterBudget: Int {
+        get { state.settings.skillRouterBudget }
+        set { state.settings.skillRouterBudget = newValue; store.save(state.settings); syncSharedSettings() }
+    }
 
     var autoLaunch: Bool {
         get { state.settings.autoLaunch }
         set {
-            state.settings.autoLaunch = newValue
+            if loginItemController.isSupported {
+                _ = loginItemController.setEnabled(newValue)
+                state.settings.autoLaunch = loginItemController.isEnabled
+            } else {
+                state.settings.autoLaunch = newValue
+            }
             store.save(state.settings)
         }
     }
@@ -134,23 +160,31 @@ final class SettingsViewModel {
         store: DesktopSettingsStore = DesktopSettingsStore(),
         commandFacade: (any DesktopSettingsCommanding)? = nil,
         cacheMaintenance: DesktopCacheMaintenance = DesktopCacheMaintenance(),
-        updateChecker: any DesktopUpdateChecking = DesktopGitHubUpdateChecker(),
-        currentVersionProvider: @escaping () -> String = {
-            Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
-        },
-        releaseURLOpener: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
-        updateInstaller: @escaping (URL) async throws -> Void = { try await DesktopUpdateInstaller.install(from: $0) }
+        loginItemController: any DesktopLoginItemControlling = SystemLoginItemController(),
+        updater: DesktopAppUpdater? = nil
     ) {
         self.state = state
         self.store = store
         self.commandFacade = commandFacade
         self.cacheMaintenance = cacheMaintenance
-        self.updateChecker = updateChecker
-        self.currentVersionProvider = currentVersionProvider
-        self.releaseURLOpener = releaseURLOpener
-        self.updateInstaller = updateInstaller
-        self.currentVersion = currentVersionProvider()
+        self.loginItemController = loginItemController
         self.state.settings = store.load()
+        if loginItemController.isSupported {
+            self.state.settings.autoLaunch = loginItemController.isEnabled
+        }
+        self.updater = updater ?? Self.makeDefaultUpdater(store: store)
+    }
+
+    private static func makeDefaultUpdater(store: DesktopSettingsStore) -> DesktopAppUpdater {
+        let bundleURL = Bundle.main.bundleURL
+        return DesktopAppUpdater(
+            currentVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
+            releaseFeed: GitHubReleaseFeedAdapter(),
+            archiveDownloader: ResumableURLSessionDownloadAdapter(),
+            bundlePlatform: MacOSBundlePlatformAdapter(currentBundleURL: bundleURL),
+            store: UserDefaultsUpdateStoreAdapter(defaults: store.userDefaults),
+            currentBundleURL: bundleURL
+        )
     }
 
     var currentAccent: DesktopAccentColor {
@@ -195,9 +229,65 @@ final class SettingsViewModel {
                     mountPath: AgentDisplayCatalog.mountPath(for: preference.targetId, customAgents: state.settings.customAgents),
                     projectPath: AgentDisplayCatalog.projectPath(for: preference.targetId, customAgents: state.settings.customAgents),
                     isVisible: preference.isVisible,
-                    isBuiltIn: AgentDisplayCatalog.isBuiltIn(targetId: preference.targetId)
+                    isBuiltIn: AgentDisplayCatalog.isBuiltIn(targetId: preference.targetId),
+                    strategy: strategy(for: preference.targetId),
+                    strategyOrigin: strategyOrigin(for: preference.targetId),
+                    isStrategyMutable: isStrategyMutable(for: preference.targetId),
+                    copyWhy: copyWhy(for: preference.targetId)
                 )
             }
+    }
+
+    func strategy(for targetId: String) -> String {
+        if let custom = state.settings.customAgents.first(where: { $0.id == targetId }) { return custom.strategy }
+        if targetId == "openclaw" { return "copy" }
+        return state.settings.targetStrategyOverrides[targetId] ?? "symlink"
+    }
+
+    func strategyOrigin(for targetId: String) -> String {
+        state.settings.customAgents.contains(where: { $0.id == targetId })
+            ? "custom"
+            : (state.settings.targetStrategyOverrides[targetId] == nil ? "builtin-default" : "user-override")
+    }
+
+    func isStrategyMutable(for targetId: String) -> Bool {
+        targetId != "openclaw" && !state.settings.customAgents.contains(where: { $0.id == targetId })
+    }
+
+    func copyWhy(for targetId: String) -> String? {
+        targetId == "openclaw" ? "OpenClaw requires copied skill directories for runtime discovery." : nil
+    }
+
+    func setStrategy(targetId: String, strategy: String) {
+        guard isStrategyMutable(for: targetId), strategy == "symlink" || strategy == "copy" else { return }
+        state.settings.targetStrategyOverrides[targetId] = strategy
+        store.save(state.settings)
+        syncSharedSettings()
+    }
+
+    var globalDeploymentStrategy: String {
+        get {
+            let mutableBuiltInIds = AgentDisplayCatalog.defaultTargetOrder.filter { isStrategyMutable(for: $0) }
+            guard !mutableBuiltInIds.isEmpty else { return "symlink" }
+            return mutableBuiltInIds.allSatisfy { strategy(for: $0) == "copy" } ? "copy" : "symlink"
+        }
+        set {
+            setGlobalDeploymentStrategy(newValue)
+        }
+    }
+
+    func setGlobalDeploymentStrategy(_ strategy: String) {
+        guard strategy == "symlink" || strategy == "copy" else { return }
+        let mutableBuiltInIds = AgentDisplayCatalog.defaultTargetOrder.filter { isStrategyMutable(for: $0) }
+        for targetId in mutableBuiltInIds {
+            if strategy == "symlink" {
+                state.settings.targetStrategyOverrides.removeValue(forKey: targetId)
+            } else {
+                state.settings.targetStrategyOverrides[targetId] = "copy"
+            }
+        }
+        store.save(state.settings)
+        syncSharedSettings()
     }
 
     func customAgentDraft(editingId: String? = nil) -> CustomAgentDraft {
@@ -246,6 +336,54 @@ final class SettingsViewModel {
                 targetId: reordered.targetId,
                 isVisible: reordered.isVisible,
                 sortOrder: preference.sortOrder
+            )
+        }
+
+        persistAgentDisplayPreferences(preferences)
+        syncSharedSettings()
+    }
+
+    func moveVisibleAgent(
+        sourceId: String,
+        targetId: String,
+        placement: HomeTagMovePlacement,
+        visibleTargetIds: [String]
+    ) {
+        guard sourceId != targetId,
+              let sourceIndex = visibleTargetIds.firstIndex(of: sourceId),
+              let targetIndex = visibleTargetIds.firstIndex(of: targetId),
+              targetId != "all"
+        else {
+            return
+        }
+
+        var reorderedVisibleIds = visibleTargetIds
+        let movedId = reorderedVisibleIds.remove(at: sourceIndex)
+        let adjustedTargetIndex = reorderedVisibleIds.firstIndex(of: targetId) ?? targetIndex
+        let insertionIndex = placement == .before ? adjustedTargetIndex : adjustedTargetIndex + 1
+        reorderedVisibleIds.insert(movedId, at: min(insertionIndex, reorderedVisibleIds.count))
+
+        let visibleSet = Set(visibleTargetIds)
+        var nextVisibleIndex = 0
+        var preferences = normalizedAgentDisplayPreferences()
+        preferences = preferences.map { preference in
+            guard visibleSet.contains(preference.targetId),
+                  nextVisibleIndex < reorderedVisibleIds.count
+            else {
+                return preference
+            }
+            defer { nextVisibleIndex += 1 }
+            return AgentDisplayPreference(
+                targetId: reorderedVisibleIds[nextVisibleIndex],
+                isVisible: preference.isVisible,
+                sortOrder: preference.sortOrder
+            )
+        }
+        preferences = preferences.enumerated().map { index, preference in
+            AgentDisplayPreference(
+                targetId: preference.targetId,
+                isVisible: preference.isVisible,
+                sortOrder: index
             )
         }
 
@@ -322,8 +460,12 @@ final class SettingsViewModel {
     }
 
     func resetConfiguration() {
+        if loginItemController.isSupported {
+            _ = loginItemController.setEnabled(false)
+        }
         state.settings = SettingsState()
         store.save(state.settings)
+        syncSharedSettings()
     }
 
     func clearMetadataCache() {
@@ -331,82 +473,28 @@ final class SettingsViewModel {
     }
 
     func checkForUpdates() async {
-        updateStatus = .checking
-        currentVersion = currentVersionProvider()
-
-        do {
-            let release = try await updateChecker.fetchLatestRelease()
-            latestVersion = release.version
-            releaseURL = release.releaseURL
-            installerURL = release.installerURL
-            if Self.isVersion(release.version, newerThan: currentVersion) {
-                updateStatus = .updateAvailable
-            } else if Self.isVersion(currentVersion, newerThan: release.version) {
-                updateStatus = .runningNewerBuild
-            } else {
-                updateStatus = .upToDate
-            }
-        } catch {
-            latestVersion = nil
-            releaseURL = nil
-            installerURL = nil
-            updateStatus = .failed
-        }
+        await updater.check(trigger: .manual)
     }
 
     func checkForUpdatesIfNeeded() async {
-        guard !hasPerformedBackgroundUpdateCheck else {
-            return
-        }
-        hasPerformedBackgroundUpdateCheck = true
-        await checkForUpdates()
+        await updater.check(trigger: .startup)
     }
 
     func openReleasePage() {
-        releaseURLOpener(releaseURL ?? Self.latestReleasesURL)
+        updater.openReleasePage()
+    }
+
+    func downloadUpdate() async {
+        await updater.download()
     }
 
     func installUpdate() async {
-        guard let installerURL else {
-            openReleasePage()
-            return
-        }
-
-        updateStatus = .installing
-        do {
-            try await updateInstaller(installerURL)
-            updateStatus = .installerOpened
-        } catch {
-            updateStatus = .failed
-        }
+        await updater.install(mode: .now)
     }
 
-    private static func isVersion(_ lhs: String, newerThan rhs: String) -> Bool {
-        let lhsComponents = semanticVersionComponents(lhs)
-        let rhsComponents = semanticVersionComponents(rhs)
-        guard !lhsComponents.isEmpty, !rhsComponents.isEmpty else {
-            return lhs.compare(rhs, options: [.caseInsensitive, .numeric]) == .orderedDescending
-        }
-
-        let count = max(lhsComponents.count, rhsComponents.count)
-        for index in 0..<count {
-            let lhsValue = index < lhsComponents.count ? lhsComponents[index] : 0
-            let rhsValue = index < rhsComponents.count ? rhsComponents[index] : 0
-            if lhsValue != rhsValue {
-                return lhsValue > rhsValue
-            }
-        }
-        return false
-    }
-
-    private static func semanticVersionComponents(_ rawValue: String) -> [Int] {
-        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let withoutPrefix = trimmed.hasPrefix("v") || trimmed.hasPrefix("V")
-            ? String(trimmed.dropFirst())
-            : trimmed
-        let prefix = withoutPrefix.split(separator: "-", maxSplits: 1).first.map(String.init) ?? withoutPrefix
-        let components = prefix.split(separator: ".").compactMap { Int($0) }
-        return components.count == prefix.split(separator: ".").count ? components : []
+    var isInstallBlocked: Bool {
+        guard case let .readyToInstall(_, _, gate) = updater.snapshot.phase else { return false }
+        return gate == .blockedByOperation
     }
 
     private func normalizedAgentDisplayPreferences() -> [AgentDisplayPreference] {
@@ -435,11 +523,31 @@ final class SettingsViewModel {
             ]
         }
         let order = normalizedAgentDisplayPreferences().map(\.targetId)
+        let strategyOverrides = Dictionary(uniqueKeysWithValues: state.settings.targetStrategyOverrides.map { target, strategy in
+            (target, [
+                "strategy": AnyCodable(strategy),
+                "updatedAt": AnyCodable(ISO8601DateFormatter().string(from: Date())),
+                "reason": AnyCodable("user"),
+            ])
+        })
 
         Task {
             _ = try? await commandFacade.saveSettings(
                 customTargets: customTargets,
-                agentDisplayOrder: order
+                agentDisplayOrder: order,
+                skillRouter: [
+                    "enabled": AnyCodable(state.settings.skillRouterEnabled),
+                    "name": AnyCodable(state.settings.skillRouterName),
+                    "defaultTokenBudget": AnyCodable(state.settings.skillRouterBudget),
+                ],
+                targetStrategyOverrides: strategyOverrides
+            )
+            _ = try? await commandFacade.saveSkillUpdateAutomation(
+                enabled: state.settings.skillUpdateEnabled,
+                mode: state.settings.skillUpdateMode,
+                intervalMinutes: state.settings.skillUpdateIntervalMinutes,
+                updateRemovedSkills: false,
+                updateChangedHere: false
             )
         }
     }

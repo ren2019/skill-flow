@@ -7,6 +7,7 @@ import type {
   LeafRecord,
   LockFile,
   ManifestFile,
+  PreferencesFile,
   ProjectionRecord,
   Result,
   Warning,
@@ -18,25 +19,29 @@ import {
   resolveProjectedSkillNames,
 } from "@skill-flow/integration/utils/naming";
 import { fail, ok } from "@skill-flow/integration/utils/result";
-import { isPathInside, pathExists, removePath } from "@skill-flow/integration/utils/fs";
+import { hashDirectory, isPathInside, pathExists, removePath } from "@skill-flow/integration/utils/fs";
 import {
   DeploymentApplier,
   type DeploymentApplierOptions,
 } from "@skill-flow/core-engine/services/deployment-applier";
 import { DeploymentPlanner } from "@skill-flow/core-engine/services/deployment-planner";
+import { SkillRouterPlanner, type SkillRouterPlan } from "@skill-flow/core-engine/services/skill-router";
 
 export type DeploymentReconcileInput = {
   manifest: ManifestFile;
   lockFile: LockFile;
   sourceIds: string[];
   adapters: ChannelAdapter[];
+  projectId?: string;
   trustedTargetRoots?: DeploymentApplierOptions["trustedTargetRoots"];
+  preferences?: PreferencesFile;
 };
 
 export type DeploymentPlanInput = Omit<DeploymentReconcileInput, "trustedTargetRoots">;
 
 export type DeploymentApplyInput = Pick<DeploymentReconcileInput, "lockFile" | "adapters" | "trustedTargetRoots"> & {
   actions: DeploymentAction[];
+  routerPlan?: SkillRouterPlan;
 };
 
 export type ImportedTargetCleanupInput = {
@@ -54,32 +59,65 @@ export type ImportedTargetCleanupInput = {
  */
 export class DeploymentReconciler {
   async reconcile(input: DeploymentReconcileInput): Promise<Result<{ actions: DeploymentAction[] }>> {
-    const planned = await this.plan(input);
+    const matchesScope = (projection: LockFile["projections"][number]) =>
+      input.projectId ? projection.projectId === input.projectId : !projection.projectId;
+    const preservedProjections = input.lockFile.projections.filter((projection) => !matchesScope(projection));
+    const scopedLockFile: LockFile = {
+      ...input.lockFile,
+      projections: input.lockFile.projections.filter(matchesScope),
+    };
+    const planned = await this.plan({
+      ...input,
+      lockFile: scopedLockFile,
+    });
     if (!planned.ok) {
       return fail(planned.errors, planned.warnings);
     }
 
+    const actions: DeploymentAction[] = input.projectId
+      ? planned.data.actions.map((action) => ({ ...action, projectId: input.projectId! }))
+      : planned.data.actions;
     const applied = await this.apply({
-      lockFile: input.lockFile,
-      actions: planned.data.actions,
+      lockFile: scopedLockFile,
+      actions,
       adapters: input.adapters,
       ...(input.trustedTargetRoots ? { trustedTargetRoots: input.trustedTargetRoots } : {}),
+      ...(planned.data.routerPlan ? { routerPlan: planned.data.routerPlan as SkillRouterPlan } : {}),
     });
     if (!applied.ok) {
       return fail(applied.errors, [...planned.warnings, ...applied.warnings]);
     }
 
-    return ok({ actions: planned.data.actions }, [...planned.warnings, ...applied.warnings]);
+    input.lockFile.projections = [...scopedLockFile.projections, ...preservedProjections];
+    if (planned.data.routerPlan) {
+      input.lockFile.routerProjections = scopedLockFile.routerProjections ?? [];
+    }
+    return ok({ actions }, [...planned.warnings, ...applied.warnings]);
   }
 
   async plan(input: DeploymentPlanInput): Promise<Result<DeploymentPlan>> {
+    const scopedLockFile: LockFile = {
+      ...input.lockFile,
+      projections: input.lockFile.projections.filter((projection) =>
+        input.projectId ? projection.projectId === input.projectId : !projection.projectId
+      ),
+    };
+    const routerPlan = input.preferences && !input.projectId
+      ? await new SkillRouterPlanner().plan({
+          manifest: input.manifest,
+          lockFile: scopedLockFile,
+          preferences: input.preferences,
+          adapters: input.adapters,
+        })
+      : undefined;
     const planner = new DeploymentPlanner(
       input.adapters,
-      this.projectedLinkNameMaps(input.manifest, input.lockFile),
+      this.projectedLinkNameMaps(input.manifest, scopedLockFile),
       input.manifest.sources
         .filter((source) => source.ownership === "external")
         .flatMap((source) => source.observedPaths ?? [])
         .map((observed) => observed.realPath),
+      routerPlan?.directLeafIdsByTarget,
     );
     const uniqueSourceIds = [...new Set(input.sourceIds)];
     const actions: DeploymentAction[] = [];
@@ -90,7 +128,7 @@ export class DeploymentReconciler {
       .map((observed) => observed.realPath);
 
     const sourcePlans = await Promise.all(uniqueSourceIds.map((sourceId) =>
-      planner.planForSource(sourceId, input.manifest, input.lockFile)
+      planner.planForSource(sourceId, input.manifest, scopedLockFile)
     ));
     for (const planned of sourcePlans) {
       if (!planned.ok) {
@@ -113,18 +151,57 @@ export class DeploymentReconciler {
       warnings.push(...planned.warnings);
     }
 
+    const driftConflict = await this.findCopyToSymlinkDriftConflict(actions, scopedLockFile);
+    if (driftConflict) {
+      return fail(driftConflict, warnings);
+    }
+
     return ok({
       actions,
       warnings,
       blocked: actions.filter((action) => action.kind === "blocked"),
-    }, warnings);
+      ...(routerPlan ? { routerPlan } : {}),
+    }, [...warnings, ...(routerPlan?.warnings ?? [])]);
+  }
+
+  private async findCopyToSymlinkDriftConflict(
+    actions: DeploymentAction[],
+    lockFile: LockFile,
+  ): Promise<{ code: "TARGET_DRIFT_CONFLICT"; message: string } | undefined> {
+    for (const action of actions) {
+      if (action.kind !== "update" || action.strategy !== "symlink") continue;
+      const existing = lockFile.projections.find((projection) =>
+        projection.sourceId === action.sourceId &&
+        projection.leafId === action.leafId &&
+        projection.target === action.target &&
+        projection.projectId === action.projectId,
+      );
+      if (!existing || existing.strategy !== "copy") continue;
+      try {
+        const stats = await fs.lstat(action.targetPath);
+        if (!stats.isDirectory() || stats.isSymbolicLink()) continue;
+        const targetHash = await hashDirectory(action.targetPath, { symlinkPolicy: "preserve-safe" });
+        if (targetHash !== action.contentHash) {
+          return {
+            code: "TARGET_DRIFT_CONFLICT",
+            message: `Refusing to replace drifted copy at ${action.targetPath} while switching to symlink. Choose keep, overwrite, or cancel explicitly.`,
+          };
+        }
+      } catch {
+        // A missing target will be recreated by the normal reconciler path.
+      }
+    }
+    return undefined;
   }
 
   async apply(input: DeploymentApplyInput) {
-    return new DeploymentApplier({
+    const applied = await new DeploymentApplier({
       adapters: input.adapters,
       ...(input.trustedTargetRoots ? { trustedTargetRoots: input.trustedTargetRoots } : {}),
     }).applyPlan(input.lockFile, input.actions);
+    if (!applied.ok || !input.routerPlan) return applied;
+    const routerApplied = await new SkillRouterPlanner().apply(input.lockFile, input.routerPlan);
+    return ok({ applied: applied.data.applied }, [...applied.warnings, ...routerApplied.warnings]);
   }
 
   async cleanupImportedTargetPaths(input: ImportedTargetCleanupInput): Promise<Warning[]> {
@@ -132,6 +209,7 @@ export class DeploymentReconciler {
     await this.ensureProjectionLedger(input.manifest, input.lockFile, input.adapters);
     const projections = input.lockFile.projections.filter(
       (projection) =>
+        !projection.projectId &&
         projection.status === "active" &&
         input.lockFile.sources[projection.sourceId]?.importMode === "bootstrap-detected" &&
         input.sourceIds.includes(projection.sourceId) &&
@@ -187,40 +265,53 @@ export class DeploymentReconciler {
       return warnings;
     }
 
-    for (const adapter of input.adapters) {
-      const detection = await adapter.detect();
-      if (!detection.available || !(await pathExists(detection.rootPath))) {
-        continue;
-      }
-      const entries = await fs.readdir(detection.rootPath, { withFileTypes: true }).catch(() => []);
-      for (const entry of entries) {
-        const targetPath = path.join(detection.rootPath, entry.name);
-        const resolvedTargetPath = path.resolve(targetPath);
-        const linkTarget = await this.resolveLinkTarget(targetPath);
-        if (!linkTarget) {
-          continue;
-        }
-        const ownerSourceId = [...checkoutRoots.entries()].find(([, checkoutPath]) =>
-          linkTarget === checkoutPath || isPathInside(checkoutPath, linkTarget),
-        )?.[0];
-        if (!ownerSourceId) {
-          continue;
-        }
-        const matchingProjection = input.lockFile.projections.some(
-          (projection) =>
-            projection.sourceId === ownerSourceId &&
-            path.resolve(projection.targetPath) === resolvedTargetPath,
-        );
-        if (matchingProjection) {
-          continue;
-        }
+    const checkoutRootEntries = [...checkoutRoots.entries()];
+    const activeProjectionKeys = new Set(
+      input.lockFile.projections.map(
+        (projection) => `${projection.sourceId}\u0000${path.resolve(projection.targetPath)}`,
+      ),
+    );
 
-        await removePath(targetPath);
-        warnings.push({
-          code: "DETACHED_TARGET_SYMLINK_REMOVED",
-          message: `Removed detached target symlink ${targetPath} because it points to source '${ownerSourceId}' without a matching projection.`,
-        });
-      }
+    const adapterWarnings = await Promise.all(
+      input.adapters.map(async (adapter): Promise<Warning[]> => {
+        const localWarnings: Warning[] = [];
+        const detection = await adapter.detect();
+        if (!detection.available || !(await pathExists(detection.rootPath))) {
+          return localWarnings;
+        }
+        const entries = await fs.readdir(detection.rootPath, { withFileTypes: true }).catch(() => []);
+        const symlinkEntries = entries.filter((entry) => entry.isSymbolicLink());
+        await Promise.all(
+          symlinkEntries.map(async (entry) => {
+            const targetPath = path.join(detection.rootPath, entry.name);
+            const resolvedTargetPath = path.resolve(targetPath);
+            const linkTarget = await this.resolveLinkTarget(targetPath);
+            if (!linkTarget) {
+              return;
+            }
+            const ownerSourceId = checkoutRootEntries.find(([, checkoutPath]) =>
+              linkTarget === checkoutPath || isPathInside(checkoutPath, linkTarget),
+            )?.[0];
+            if (!ownerSourceId) {
+              return;
+            }
+            if (activeProjectionKeys.has(`${ownerSourceId}\u0000${resolvedTargetPath}`)) {
+              return;
+            }
+
+            await removePath(targetPath);
+            localWarnings.push({
+              code: "DETACHED_TARGET_SYMLINK_REMOVED",
+              message: `Removed detached target symlink ${targetPath} because it points to source '${ownerSourceId}' without a matching projection.`,
+            });
+          }),
+        );
+        return localWarnings;
+      }),
+    );
+
+    for (const localWarnings of adapterWarnings) {
+      warnings.push(...localWarnings);
     }
 
     return warnings;
@@ -274,6 +365,7 @@ export class DeploymentReconciler {
     lockFile: LockFile,
   ): Map<DeploymentTargetId, Map<string, string>> {
     const maps = new Map<DeploymentTargetId, Map<string, string>>();
+    const leafById = new Map(lockFile.leafInventory.map((leaf) => [leaf.id, leaf]));
     const targets = new Set<DeploymentTargetId>(
       Object.values(manifest.bindings).flatMap((binding) => binding.enabledTargets),
     );
@@ -292,7 +384,7 @@ export class DeploymentReconciler {
               ? sourceLock.leafIds
               : binding.selectedLeafIds;
             return leafIds
-              .map((leafId) => lockFile.leafInventory.find((leaf) => leaf.id === leafId))
+              .map((leafId) => leafById.get(leafId))
               .filter((leaf): leaf is LockFile["leafInventory"][number] => Boolean(leaf))
               .map((leaf) => ({
                 leafId: leaf.id,
@@ -316,10 +408,11 @@ export class DeploymentReconciler {
   ): Promise<void> {
     const targetRoots = await this.targetRoots(adapters);
     const projectedNameCache = new Map<DeploymentTargetId, Map<string, string>>();
+    const projectProjections = lockFile.projections.filter((projection) => Boolean(projection.projectId));
     const managed = this.activeProjections(lockFile)
-      .filter((projection) => lockFile.sources[projection.sourceId]?.importMode !== "bootstrap-detected");
+      .filter((projection) => !projection.projectId && lockFile.sources[projection.sourceId]?.importMode !== "bootstrap-detected");
     const previousBootstrap = this.activeProjections(lockFile).filter(
-      (projection) => lockFile.sources[projection.sourceId]?.importMode === "bootstrap-detected",
+      (projection) => !projection.projectId && lockFile.sources[projection.sourceId]?.importMode === "bootstrap-detected",
     );
     const bootstrap: LockFile["projections"] = [];
 
@@ -388,11 +481,11 @@ export class DeploymentReconciler {
       }
     }
 
-    lockFile.projections = [...managed, ...bootstrap];
+    lockFile.projections = [...managed, ...bootstrap, ...projectProjections];
   }
 
   private activeProjections(lockFile: LockFile): LockFile["projections"] {
-    return lockFile.projections.filter((projection) => projection.status === "active");
+    return lockFile.projections.filter((projection) => !projection.projectId && projection.status === "active");
   }
 
   private bootstrapImportedTargets(

@@ -79,32 +79,8 @@ final class AppStateManager {
 
     // MARK: - 状态转换方法
 
-    func selectSection(_ section: Section) {
-        selectedSection = section
-    }
-
     func selectSource(_ sourceId: String?) {
         selectedSourceId = sourceId
-    }
-
-    func toggleInspector() {
-        inspectorVisible.toggle()
-    }
-
-    func toggleCompactSidebar() {
-        compactSidebarVisible.toggle()
-    }
-
-    func setInspectorVisible(_ visible: Bool) {
-        inspectorVisible = visible
-    }
-
-    func setCompactSidebarVisible(_ visible: Bool) {
-        compactSidebarVisible = visible
-    }
-
-    func setSearchQuery(_ query: String) {
-        searchQuery = query
     }
 
     func clearSearch() {
@@ -127,18 +103,6 @@ final class AppStateManager {
         updatingSourceIds = ids
     }
 
-    func addUpdatingSourceId(_ id: String) {
-        updatingSourceIds.insert(id)
-    }
-
-    func addUpdatingSourceIds<S: Sequence>(_ ids: S) where S.Element == String {
-        updatingSourceIds.formUnion(ids)
-    }
-
-    func removeUpdatingSourceId(_ id: String) {
-        updatingSourceIds.remove(id)
-    }
-
     func isUpdatingCurrentGroup() -> Bool {
         guard let selectedSourceId else {
             return false
@@ -159,10 +123,14 @@ final class AppStateManager {
     }
 
     func setHealthStatus(_ status: HealthStatus) {
+        guard healthStatus != status else { return }
         healthStatus = status
     }
 
     func setLatestWarnings(_ warnings: [BridgeIssue]) {
+        if warnings.isEmpty, latestWarnings.isEmpty {
+            return
+        }
         latestWarnings = warnings
         latestWarningPresentations = warnings.map { warning in
             let presentation = DesktopIssuePresentationCatalog.presentation(forInternalCode: warning.code)
@@ -181,47 +149,11 @@ final class AppStateManager {
         }
     }
 
-    func setDeploymentFilter(target: String, kind: String) {
-        deploymentFilterTarget = target
-        deploymentFilterKind = kind
-    }
-
-    func resetDeploymentFilters() {
-        deploymentFilterTarget = "All"
-        deploymentFilterKind = "All"
-    }
-
-    func setPendingDetailRename(_ rename: PendingDetailRename?) {
-        pendingDetailRename = rename
-    }
-
-    func setDoctorIssues(_ issues: [DoctorIssueRow]) {
-        doctorIssues = issues
-    }
-
     func setLastDoctorError(_ error: String?) {
         lastDoctorError = error
     }
 
-    func resetToDefaults() {
-        selectedSection = .overview
-        selectedSourceId = nil
-        sourceIds = []
-        inspectorVisible = true
-        compactSidebarVisible = true
-        loadState = .idle
-        isRefreshing = false
-        updatingSourceIds = []
-        toast = nil
-        searchQuery = ""
-        deploymentFilterTarget = "All"
-        deploymentFilterKind = "All"
-        pinnedSourceIds = []
-        healthStatus = .unknown
-        latestWarnings = []
-        latestWarningPresentations = []
-        pendingDetailRename = nil
-        doctorIssues = []
-        lastDoctorError = nil
+    func setDoctorIssues(_ issues: [DoctorIssueRow]) {
+        doctorIssues = issues
     }
 }
