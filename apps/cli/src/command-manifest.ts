@@ -43,7 +43,7 @@ export const CLI_COMMAND_MANIFEST: readonly CliCommandSpec[] = [
     effect: "pure-read",
     supportsJson: true,
     options: ["--config <file>", "--json"],
-    notes: "Reads remote metadata. Exit 3 when any observation is unverified.",
+    notes: "ok means the query ran. Require exit 0 and data.incomplete=false for complete evidence. Exit 3 indicates partial or unavailable evidence.",
   },
   {
     command: "policy",

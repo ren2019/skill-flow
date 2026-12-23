@@ -418,6 +418,13 @@ struct MainView: View {
     @State private var groupEditorValidationKey: String?
     @State private var groupEditorOptions: CollectionEditorOptions?
     @State private var groupEditorOptionsTask: Task<Void, Never>?
+    @State private var skills = SkillControls()
+    @State private var toolQuery = ""
+    @State private var toolReview: ToolReview?
+    @State private var checkingTool = false
+    @State private var toolMode = ""
+    @State private var suggestions = false
+    @State private var suggestionHeight: CGFloat = 0
     @FocusState private var focusedSearchField: SearchFieldFocus?
     private let importAutoPreviewLimit = 4
 
@@ -698,6 +705,13 @@ struct MainView: View {
             }
         }
         .tint(AppTheme.brand(for: accent))
+        .sheet(item: $toolReview) { review in
+            ToolSheet(bridge: viewModel.bridgeClient, query: toolQuery, result: review) { source in
+                viewModel.searchQuery = ""
+                skills.filter = nil
+                navigation.showDetail(source)
+            }
+        }
         .sheet(isPresented: $isUpdateDetailPresented) {
             DesktopUpdateDetailView(
                 viewModel: settingsViewModel,
@@ -937,6 +951,73 @@ struct MainView: View {
 
     private func homeSearchField(width: CGFloat) -> some View {
         searchField(width: width)
+            .onChange(of: focusedSearchField) { _, current in
+                suggestions = current == .home
+                if !suggestions { toolMode = "" }
+            }
+            .onTapGesture { focusedSearchField = .home; suggestions = true }
+            .onChange(of: viewModel.searchQuery) { _, _ in suggestions = focusedSearchField == .home }
+            .onExitCommand { suggestions = false; focusedSearchField = nil }
+            .overlay(alignment: .topLeading) {
+                if suggestions {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            if toolMode.isEmpty {
+                                menuEntry("添加技能", "doc.badge.plus") {
+                                    suggestions = false
+                                    focusedSearchField = nil
+                                    Task { await homeContainer.showImportPage() }
+                                }
+                                menuEntry("添加命令行工具和技能", "terminal") { toolMode = "工具" }
+                                menuEntry("添加应用、命令行工具和技能", "macwindow.badge.plus") { toolMode = "应用" }
+                            } else {
+                                menuEntry("输入" + toolMode + "名称或来源地址", "chevron.backward") { toolMode = "" }
+                            }
+                        } else {
+                            menuEntry(checkingTool ? "正在核对…" : "查找工具或应用", "magnifyingglass") { submitSearch(toolOnly: true) }
+                            menuEntry("按原方式导入技能", "doc.badge.plus") { importSearch() }
+                        }
+                    }.padding(7).frame(width: max(width, 228), alignment: .leading)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                        .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { suggestionHeight = $0 }
+                        .offset(y: Self.headerSearchFieldHeight + 6)
+                }
+            }
+            .zIndex(2)
+    }
+
+    private func menuEntry(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6).contentShape(Rectangle())
+        }.font(.system(size: 12)).buttonStyle(.plain).disabled(checkingTool)
+    }
+
+    private func importSearch() {
+        suggestions = false
+        Task {
+            if await homeContainer.handleHomeSearchSubmit(viewModel.searchQuery) { focusedSearchField = nil }
+        }
+    }
+
+    private func submitSearch(toolOnly: Bool) {
+        let query = viewModel.searchQuery
+        guard !checkingTool, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        checkingTool = true
+        Task {
+            let reply = await ToolReview.lookup(viewModel.bridgeClient, query: query)
+            checkingTool = false
+            guard viewModel.searchQuery == query, isHomePage else { return }
+            if reply.matched || toolOnly {
+                toolQuery = query
+                focusedSearchField = nil
+                suggestions = false
+                toolReview = reply
+            } else {
+                importSearch()
+            }
+        }
     }
 
     private func searchField(width: CGFloat) -> some View {
@@ -945,7 +1026,7 @@ struct MainView: View {
                 .foregroundStyle(AppTheme.textMuted(for: theme))
             ZStack(alignment: .leading) {
                 if Self.shouldShowSearchPrompt(query: viewModel.searchQuery, isFocused: focusedSearchField == .home) {
-                    Text(t("placeholder.home.search_group_author"))
+                    Text("搜索或添加技能、工具")
                         .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(AppTheme.textMuted(for: theme))
                         .textCase(.uppercase)
@@ -958,14 +1039,7 @@ struct MainView: View {
                     .foregroundStyle(AppTheme.textPrimary(for: theme))
                     .textCase(.uppercase)
                     .focused($focusedSearchField, equals: .home)
-                    .onSubmit {
-                        Task {
-                            let handled = await homeContainer.handleHomeSearchSubmit(viewModel.searchQuery)
-                            if handled {
-                                focusedSearchField = nil
-                            }
-                        }
-                    }
+                    .onSubmit { submitSearch(toolOnly: !toolMode.isEmpty) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1511,6 +1585,8 @@ struct MainView: View {
         case .detail:
             DetailScreen(
                 container: detailContainer,
+                bridge: viewModel.bridgeClient,
+                controls: skills,
                 sidebarWidth: layout.detailSidebarWidth,
                 theme: theme,
                 accent: accent,
@@ -1538,6 +1614,14 @@ struct MainView: View {
         .ignoresSafeArea(.container, edges: .top)
     }
 
+    private var groupStateKey: String {
+        viewModel.groupCards.map { card in
+            let skillIDs = card.skills.filter(\.isEnabled).map(\.id).joined(separator: ",")
+            let targetIDs = card.targets.filter(\.isEnabled).map(\.id).joined(separator: ",")
+            return [card.id, skillIDs, targetIDs, String(viewModel.isUpdatingSource(card.id))].joined(separator: "|")
+        }.joined(separator: "|")
+    }
+
     private func homeMainColumn(
         layout: LayoutMetrics,
         homeTagSnapshot: GroupTagController.HomeSnapshot,
@@ -1546,13 +1630,17 @@ struct MainView: View {
     ) -> some View {
         VStack(spacing: 0) {
             homeMainHeader(layout: layout, isSidebarVisible: isSidebarVisible)
+                .zIndex(2)
+                .task(id: groupStateKey) { await skills.refresh(viewModel.bridgeClient) }
             homeContent(
                 layout: layout,
                 homeTagSnapshot: homeTagSnapshot,
                 visibleCards: visibleCards,
                 isSidebarVisible: isSidebarVisible
             )
+            .padding(.top, suggestions ? suggestionHeight : 0)
         }
+        .onDisappear { suggestions = false; toolMode = "" }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -1774,7 +1862,13 @@ struct MainView: View {
                                 skillsCollapsed: false,
                                 isUpdating: viewModel.isUpdatingSource(card.id) && !viewModel.isQueuedUpdateSource(card.id),
                                 isQueued: viewModel.isQueuedUpdateSource(card.id),
+                                modifiedCount: skills.modified[card.id]?.count ?? 0,
+                                onShowModified: {
+                                    skills.filter = card.id
+                                    navigation.showDetail(card.id)
+                                },
                                 onOpen: {
+                                    skills.filter = nil
                                     navigation.showDetail(card.id)
                                 },
                                 onRename: {
@@ -3397,7 +3491,7 @@ private struct LayoutMetrics {
     }
 
     var detailSidebarWidth: CGFloat {
-        detailStacks ? max(0, width - 24) : (width <= 860 ? 230 : 280)
+        detailStacks ? max(0, width - 24) : (width <= 1024 ? 230 : 280)
     }
 
     var gridFrameWidth: CGFloat {

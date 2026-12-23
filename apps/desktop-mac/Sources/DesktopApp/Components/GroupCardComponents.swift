@@ -418,6 +418,8 @@ struct SharedGroupCard: View {
     let skillsCollapsed: Bool
     let isUpdating: Bool
     let isQueued: Bool
+    let modifiedCount: Int
+    let onShowModified: (() -> Void)?
     let onOpen: (() -> Void)?
     let onRename: (() -> Void)?
     let onUpdate: () -> Void
@@ -479,6 +481,8 @@ struct SharedGroupCard: View {
         skillsCollapsed: Bool,
         isUpdating: Bool,
         isQueued: Bool = false,
+        modifiedCount: Int = 0,
+        onShowModified: (() -> Void)? = nil,
         onOpen: (() -> Void)?,
         onRename: (() -> Void)? = nil,
         onUpdate: @escaping () -> Void,
@@ -520,6 +524,8 @@ struct SharedGroupCard: View {
         self.skillsCollapsed = skillsCollapsed
         self.isUpdating = isUpdating
         self.isQueued = isQueued
+        self.modifiedCount = modifiedCount
+        self.onShowModified = onShowModified
         self.onOpen = onOpen
         self.onRename = onRename
         self.onUpdate = onUpdate
@@ -609,6 +615,11 @@ struct SharedGroupCard: View {
         VStack(alignment: .leading, spacing: scale.cardSpacing) {
             header
 
+            if modifiedCount > 0, let onShowModified {
+                Button(action: onShowModified) {
+                    Label("\(modifiedCount) 个技能已修改", systemImage: "pencil.circle")
+                }.font(.system(size: 12)).buttonStyle(.link)
+            }
             if displayMode.showsHeaderDivider {
                 dashedDivider
             }
@@ -2809,6 +2820,7 @@ private struct GroupTagEditorNotificationObserver: View {
 extension SharedGroupCard: Equatable {
     nonisolated static func == (lhs: SharedGroupCard, rhs: SharedGroupCard) -> Bool {
         lhs.card == rhs.card
+            && lhs.modifiedCount == rhs.modifiedCount
             && lhs.theme == rhs.theme
             && lhs.accent == rhs.accent
             && lhs.displayMode == rhs.displayMode

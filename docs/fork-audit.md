@@ -7,7 +7,11 @@ writes a checkout or plans updates. Normal install, update and Pin behavior is u
 
 ## Explicit relationship and comparisons
 
-Keep a trusted JSON file outside the downloaded repository. Pass it on every check with
+Keep a trusted JSON file outside the downloaded repository. The default is
+`<state root>/upstreams/<sha256 of UTF-8 source ID, lowercase hex>.json`.
+Use a user-owned directory and single-link file (0700/0600 recommended, private ACL on Windows).
+No repository configuration is searched. Only an absent default enables discovery.
+Override it for one check with
 `skill-flow audit sample --config /absolute/path/to/audit.json --json`. The source ID and
 locator must match the manifest exactly. Replace all example addresses and hashes with
 reviewed values. Omit a baseline when its provenance is unknown.
@@ -79,4 +83,10 @@ Exit 0 means all requested observations completed, including any detected change
 Exit 3 means the query ran but some evidence is missing. Check data.incomplete, reason and
 each point's change and reason. Exit 2 covers invalid configuration, unknown source or
 unreadable state. Keep the last reviewed configuration to undo a manual baseline edit.
-Removing the config argument returns to automatic discovery with an unknown baseline.
+Removing the config argument restores the local default, or discovery when absent.
+
+JSON ok indicates query execution only. Require exit 0, ok=true and data.incomplete=false.
+A complete data.verdict is changed or unchanged for the observed points. With no points,
+unchanged makes no claim about unobserved remotes. Exit 3 sets meta.partial and emits
+AUDIT_INCOMPLETE. The verdict is partial with any known comparison (including upstream)
+or unavailable with none. Preserve known changes and inspect each reason in both cases.

@@ -161,6 +161,8 @@ struct DetailScreen: View {
     private let detailSidebarTitleSize: CGFloat = 13
     private let detailSidebarMetaSize: CGFloat = 11
 
+    let bridge: BridgeClient
+    let controls: SkillControls
     let container: DetailScreenContainer
     @Bindable var screenState: DetailScreenState
     let sidebarWidth: CGFloat
@@ -170,11 +172,15 @@ struct DetailScreen: View {
 
     init(
         container: DetailScreenContainer,
+        bridge: BridgeClient,
+        controls: SkillControls,
         sidebarWidth: CGFloat,
         theme: DesktopThemeMode,
         accent: DesktopAccentColor,
         updateButtonRotation: Double
     ) {
+        self.bridge = bridge
+        self.controls = controls
         self.container = container
         self.screenState = container.screenState
         self.sidebarWidth = sidebarWidth
@@ -202,6 +208,9 @@ struct DetailScreen: View {
                 .task(id: sourceId) {
                     await container.enterDetail(sourceId: sourceId)
                 }
+                .task(id: container.detailRevision) {
+                    await controls.refresh(bridge)
+                }
                 .onChange(of: container.detailRevision) {
                     container.reconcileDetailSelection(sourceId: sourceId)
                 }
@@ -216,21 +225,14 @@ struct DetailScreen: View {
         detail: DetailViewModel?,
         fallbackRow: SourceRow?
     ) -> some View {
-        let skills = detail?.skills ?? []
+        let filtering = controls.filter == groupId
+        let skills = (detail?.skills ?? []).filter { !filtering || controls.modified[groupId]?.contains($0.id) == true }
         let isConfigurationReadOnly = detail?.saveState.phase == .readOnly
         let selectedItemId = DetailRouteBootstrap.selectedSidebarItemId(state: screenState, sourceId: groupId)
 
         return VStack(alignment: .leading, spacing: 0) {
             ScrollView {
                 ZStack(alignment: .topLeading) {
-                    if let indicatorFrame = detailIndicatorFrame(itemId: selectedItemId, detail: detail) {
-                        RoundedRectangle(cornerRadius: 999)
-                            .fill(AppTheme.brand(for: accent, in: theme))
-                            .frame(width: 4, height: indicatorFrame.height)
-                            .offset(x: 0, y: indicatorFrame.minY)
-                            .animation(.spring(response: 0.22, dampingFraction: 0.82), value: selectedItemId)
-                    }
-
                     VStack(alignment: .leading, spacing: 0) {
                         detailGroupListRow(
                             groupId: groupId,
@@ -238,13 +240,18 @@ struct DetailScreen: View {
                             fallbackRow: fallbackRow,
                             isConfigurationReadOnly: isConfigurationReadOnly
                         )
+                        .overlay(alignment: .leading) { selectionMark(selectedItemId == detailGroupItemId(groupId)) }
                         detailSkillsLabelRow
+                        if filtering {
+                            Button("仅已修改 · 显示全部") { controls.filter = nil }.buttonStyle(.link).font(.caption)
+                        }
                         ForEach(skills) { skill in
                             detailSkillListRow(
                                 groupId: groupId,
                                 skill: skill,
                                 isConfigurationReadOnly: isConfigurationReadOnly
                             )
+                            .overlay(alignment: .leading) { selectionMark(selectedItemId == detailSkillItemId(skill.id)) }
                         }
                     }
                     .padding(.leading, 14)
@@ -487,6 +494,8 @@ struct DetailScreen: View {
         _ = screenState.detailDocumentLoadRevision
 
         return VStack(alignment: .leading, spacing: 12) {
+            InvocationControls(bridge: bridge, controls: controls, id: skill.id)
+                .id(skill.id + String(skill.isEnabled) + String(container.isUpdatingCurrentGroup))
             detailNoteSection(sourceId: groupId, leafId: skill.id)
             securityReviewSection(groupId: groupId, leafId: skill.id)
             VStack(alignment: .leading, spacing: 10) {
@@ -648,6 +657,7 @@ struct DetailScreen: View {
 
                 Spacer(minLength: 0)
 
+                if let id = container.sourceId { UpstreamButton(bridge: bridge, id: id).id(id) }
                 detailHeaderActionButtons(
                     sourceId: container.sourceId,
                     title: detail?.title ?? fallbackTitle,
@@ -880,6 +890,31 @@ struct DetailScreen: View {
         .frame(height: DetailSidebarLayout.skillDividerHeight)
     }
 
+    @ViewBuilder private func selectionMark(_ visible: Bool) -> some View {
+        if visible {
+            RoundedRectangle(cornerRadius: 999).fill(AppTheme.brand(for: accent, in: theme))
+                .frame(width: 4, height: DetailSidebarLayout.indicatorHeight).offset(x: -14)
+        }
+    }
+
+    private var modificationBadge: some View {
+        Text("已修改").font(.system(size: 10, weight: .medium))
+            .foregroundStyle(AppTheme.brand(for: accent, in: theme))
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(AppTheme.brand(for: accent, in: theme).opacity(0.1), in: Capsule()).fixedSize()
+    }
+
+    @ViewBuilder private func sidebarStats(_ items: [DetailInfoLayout.Item], _ content: String?) -> some View {
+        ForEach(items) { item in
+            detailInfoItem(item, fontSize: detailSidebarMetaSize)
+                .help(item.id == "word-count" ? "词数" : item.text)
+        }
+        if let content, !content.isEmpty {
+            Text(String(content.count) + " 字符").font(.system(size: detailSidebarMetaSize))
+                .foregroundStyle(AppTheme.textMuted(for: theme)).fixedSize()
+        }
+    }
+
     private func detailSkillListRow(
         groupId: String,
         skill: DetailViewModel.DetailSkill,
@@ -896,26 +931,48 @@ struct DetailScreen: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 5) {
-                    Text(skill.title)
-                        .font(.system(size: detailSidebarTitleSize, weight: isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? AppTheme.brand(for: accent, in: theme) : AppTheme.textPrimary(for: theme))
-                        .lineLimit(1)
+            Button {
+                scheduleSkillSelection(groupId: groupId, skill: skill)
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Text(skill.title)
+                            .font(.system(size: detailSidebarTitleSize, weight: isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? AppTheme.brand(for: accent, in: theme) : AppTheme.textPrimary(for: theme))
+                            .fixedSize(horizontal: false, vertical: true)
 
-                    if !skillNote.isEmpty {
-                        Image(systemName: "note.text")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(AppTheme.textMuted(for: theme).opacity(0.85))
-                            .help(skillNote)
+                        if !skillNote.isEmpty {
+                            Image(systemName: "note.text")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(AppTheme.textMuted(for: theme).opacity(0.85))
+                                .help(skillNote)
+                        }
+                    }
+
+                    let items = DetailInfoLayout.headerItems(version: skill.version, documentContent: skill.documentContent, locale: locale)
+                    let modified = controls.modified[groupId]?.contains(skill.id) == true
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            sidebarStats(items, skill.documentContent)
+                            if modified { modificationBadge }
+                        }.fixedSize()
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) { sidebarStats(items, skill.documentContent) }.fixedSize()
+                            if modified { modificationBadge }
+                        }.fixedSize()
+                        VStack(alignment: .leading, spacing: 4) {
+                            sidebarStats(items, skill.documentContent)
+                            if modified { modificationBadge }
+                        }
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
 
-                detailInfoRow(version: skill.version, documentContent: skill.documentContent, fontSize: detailSidebarMetaSize)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .frame(maxHeight: .infinity, alignment: .center)
+            .buttonStyle(.plain)
 
-            Spacer(minLength: 10)
 
             Button {
                 Task { await container.setSkillEnabled(skill.id, enabled: !skill.isEnabled, sourceId: groupId) }
@@ -938,13 +995,11 @@ struct DetailScreen: View {
                 isSelected: skill.isEnabled
             )
         }
-        .frame(height: DetailSidebarLayout.skillRowHeight)
+        .padding(.vertical, 8)
+        .frame(minHeight: DetailSidebarLayout.skillRowHeight)
         .opacity(isPending ? 0.72 : 1)
         .contentShape(Rectangle())
         .desktopRowHover(theme: theme, accent: accent, isEnabled: !isPending, isSelected: isSelected)
-        .onTapGesture {
-            scheduleSkillSelection(groupId: groupId, skill: skill)
-        }
     }
 
     @ViewBuilder
@@ -980,7 +1035,8 @@ struct DetailScreen: View {
             Text(item.text)
                 .font(.system(size: fontSize, weight: .regular))
                 .foregroundStyle(AppTheme.textMuted(for: theme))
-                .lineLimit(1)
+                .lineLimit(fontSize == detailSidebarMetaSize ? nil : 1)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

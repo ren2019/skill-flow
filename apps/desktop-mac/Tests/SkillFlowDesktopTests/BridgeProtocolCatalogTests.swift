@@ -29,6 +29,7 @@ final class BridgeProtocolCatalogTests: XCTestCase {
             "add",
             "check-updates",
             "update",
+            "desktop-skills",
         ])
     }
 

@@ -50,7 +50,7 @@ function assessment(state: Observation) {
   return { guidance, status: failed ? "failed" : partial ? "partial" : "checked" };
 }
 
-async function preview(id: string, options: Options) {
+export async function packagePreview(id: string, options: Options) {
   const { action, runningVersion } = options;
   const { config, review, file } = await reviewedConfig(id);
   if (review !== options.review) throw Error("Review the current local configuration first.");
@@ -104,7 +104,7 @@ export function registerPackage(external: Command) {
         }
         // Rebuild the plan on every invocation, including manager identity,
         // registration, App, client search order and source fingerprints.
-        const { config, plan } = await preview(id, options);
+        const { config, plan } = await packagePreview(id, options);
         if (approval === undefined) {
           const blocked = plan.status === "failed" || (action !== "check" && plan.reason !== "ready" &&
             !["restart-pending", "already-registered", "already-current"].includes(plan.reason));
@@ -112,26 +112,32 @@ export function registerPackage(external: Command) {
         }
         if (!approval || approval !== (plan.adoptionConsent ?? plan.confirmation) ||
             (await reviewedConfig(id)).review !== plan.review) return reply(plan, 4, "Changed or unavailable plan.");
-        let failed = false;
-        try { await runManager(config, plan.executable, plan.args, true); }
-        catch { failed = true; }
-        const after = await observe(config, plan.executable, options.runningVersion);
-        const assessmentAfter = assessment(after);
-        if (action === "update" && assessmentAfter.status !== "failed" &&
-            (after.owner.outdated || after.owner.version === plan.before.owner.version)) {
-          assessmentAfter.status = "partial";
-          assessmentAfter.guidance.push("No verified update. Recheck the manager version and outstanding updates.");
-        }
-        const privateChanged = plan.before.skills.some((row, i) => row.private &&
-          JSON.stringify(row) !== JSON.stringify(after.skills[i]));
-        const data = { ...plan, confirmation: null, adoptionConsent: null, after, ...assessmentAfter,
-          result: failed ? "command-failed" : "command-completed", privateChanged };
-        if (failed || privateChanged || data.status === "failed" || after.owner.state === "absent") {
-          return reply({ ...data, status: "failed" }, 1, "Inspect the external owner for partial changes. No retry or cleanup.");
-        }
-        return reply(data, data.status === "partial" ? 3 : 0);
+        const {data, code} = await applyPackage(config, plan, action, options.runningVersion);
+        return reply(data, code, code === 1 ? "Inspect the external owner for partial changes. No retry or cleanup." : "");
       } catch {
         return reply(null, 4, "Check the local private configuration, review digest and package manager identity.");
       }
     });
+}
+
+export async function applyPackage(config: Awaited<ReturnType<typeof packagePreview>>["config"],
+  plan: Awaited<ReturnType<typeof packagePreview>>["plan"], action: string, runningVersion?: string) {
+  let failed = false;
+  try { await runManager(config, plan.executable, plan.args, true); }
+  catch { failed = true; }
+  const after = await observe(config, plan.executable, runningVersion);
+  const assessmentAfter = assessment(after);
+  if (action === "update" && assessmentAfter.status !== "failed" &&
+      (after.owner.outdated || after.owner.version === plan.before.owner.version)) {
+    assessmentAfter.status = "partial";
+    assessmentAfter.guidance.push("No verified update. Recheck the manager version and outstanding updates.");
+  }
+  const privateChanged = plan.before.skills.some((row, i) => row.private &&
+    JSON.stringify(row) !== JSON.stringify(after.skills[i]));
+  const data = { ...plan, confirmation: null, adoptionConsent: null, after, ...assessmentAfter,
+    result: failed ? "command-failed" : "command-completed", privateChanged };
+  if (failed || privateChanged || data.status === "failed" || after.owner.state === "absent") {
+    return {data: {...data, status:"failed"}, code:1 as const};
+  }
+  return {data, code:data.status === "partial" ? 3 as const : 0 as const};
 }

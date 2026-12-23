@@ -44,6 +44,7 @@ export const BRIDGE_COMMAND_NAMES = [
   "save-settings",
   "agent-effective-view",
   "copy-agent-configuration",
+  "desktop-skills",
   "bulk-source-operation",
 ] as const;
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -77,12 +78,101 @@ esac
       if (human) return r.stdout;
       const output = JSON.parse(r.stdout);
       expect(output.ok).toBe(code !== 2);
+      if (code === 3) {
+        expect(output.meta.partial).toBe(true);
+        expect(output.warnings).toContainEqual(expect.objectContaining({ code: "AUDIT_INCOMPLETE" }));
+      }
       return output.data;
     }
     const snapshot = async () => Promise.all([store.manifestPath, store.lockPath, store.preferencesPath, store.collectionsPath, config]
       .map(async file => [await fs.readFile(file, "utf8"), (await fs.stat(file)).mtimeMs]));
-    return { run, snapshot };
+    function desktop(fields: Record<string, unknown>, success = true) {
+      const request = { protocolVersion: "1.0", command: "desktop-skills", requestId: "audit",
+        payload: { op: "upstream", id: sourceId, ...fields } };
+      const r = spawnSync(process.execPath, ["--import", preload, "--import", "tsx",
+        "src/desktop-bridge.ts", "bridge", "--json"], {
+        input: JSON.stringify(request), encoding: "utf8", timeout: 10000,
+        cwd: path.resolve(import.meta.dirname, "../.."),
+        env: { ...process.env, PATH: root + path.delimiter + process.env.PATH },
+      });
+      const output = JSON.parse(r.stdout);
+      expect(output.ok, r.stderr + r.stdout).toBe(success);
+      return output.data;
+    }
+    return { run, snapshot, desktop };
   }
+
+  test("bridge edits and default CLI audits share trusted baselines without advancing them", async () => {
+    const { run, desktop } = await fixture();
+    const dir = path.join(sandbox.stateRoot, "upstreams");
+    const file = path.join(dir, createHash("sha256").update("sample").digest("hex") + ".json");
+    const row = { name: "docs", url: "https://github.com/vendor/skills.git", ref: "main", path: "skills/example" };
+    await fs.mkdir(dir, { mode: 0o700 });
+    await fs.writeFile(file, JSON.stringify({ sourceId: "sample", locator: original, upstream: direct,
+      comparisons: [row] }), { mode: 0o600 });
+    const partial = desktop({});
+    expect(partial).toMatchObject({ verdict: "partial", incomplete: true, changed: 1, unknown: 1 });
+    expect((await run(undefined, 3)).comparisons[0].baseline).toBeNull();
+    const edit = { op: "saveUpstream", token: partial.token, name: row.name, ref: row.ref, url: row.url, baseline: head };
+    expect(desktop(edit)).toEqual({ saved: true });
+    const raw = await fs.readFile(file, "utf8");
+    const cli = await run();
+    expect(cli).toMatchObject({ verdict: "changed", incomplete: false,
+      comparisons: [{ path: row.path, baseline: head, change: "unchanged" }] });
+    expect(desktop({})).toMatchObject({ changed: 1, unknown: 0, subscription: cli.subscription });
+    desktop(edit, false);
+    expect(await fs.readFile(file, "utf8")).toBe(raw);
+    await fs.writeFile(file, JSON.stringify({ sourceId: "sample", locator: original,
+      upstream: { ...direct, url: "https://example.invalid/denied/tool.git" } }));
+    expect(desktop({})).toMatchObject({ changed: 0, unknown: 1, incomplete: true, verdict: "unavailable" });
+    expect((await run(undefined, 3)).verdict).toBe("unavailable");
+    if (process.platform !== "win32") {
+      await fs.chmod(dir, 0o777);
+      desktop({}, false);
+      await run(undefined, 2);
+    }
+  }, 30000);
+
+  test("trusted local defaults, explicit override and fail-closed reads", async () => {
+    const { run } = await fixture();
+    const dir = path.join(sandbox.stateRoot, "upstreams");
+    const file = path.join(dir, createHash("sha256").update("sample").digest("hex") + ".json");
+    await fs.mkdir(dir, { mode: 0o700 });
+    const config = { sourceId: "sample", locator: original, upstream: direct };
+    await fs.writeFile(file, JSON.stringify(config), { mode: 0o600 });
+    expect((await run()).verdict).toBe("changed");
+    await fs.writeFile(file, "{");
+    await run(undefined, 2);
+    expect((await run({ upstream: { ...direct, baseline: head } })).verdict).toBe("unchanged");
+    await fs.writeFile(file, JSON.stringify({ ...config, locator: "other" }));
+    await run(undefined, 2);
+    if (process.platform !== "win32") {
+      await fs.writeFile(file, JSON.stringify(config));
+      await fs.chmod(file, 0o666);
+      await run(undefined, 2);
+      await fs.rename(dir, dir + "-other");
+      await fs.symlink(dir + "-other", dir);
+      await run(undefined, 2);
+    }
+  }, 20000);
+
+  test.each([
+    ["changed", direct, [], 0],
+    ["unchanged", { ...direct, baseline: head }, [], 0],
+    ["partial", direct, [{ ...direct, name: "bad", path: "absent" }], 3],
+    ["unavailable", { ...direct, url: "https://example.invalid/denied/tool.git" }, [], 3],
+  ] as const)("audit verdict %s", async (verdict, upstream, comparisons, code) => {
+    const { run } = await fixture();
+    const options = { upstream, comparisons };
+    const data = await run(options, code);
+    expect(data.verdict).toBe(verdict);
+    expect(data.incomplete).toBe(code === 3);
+    if (verdict === "partial") {
+      expect(data.upstream.change).toBe("changed");
+      expect(data.comparisons[0].reason).toBe("subtree-unavailable");
+    }
+    expect(await run(options, code, true)).toContain("Audit: " + verdict);
+  }, 20000);
 
   test("private fork, same release, separate Pin, upstream and two subtree pointers, no baseline advance", async () => {
     const { run, snapshot } = await fixture();

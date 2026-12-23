@@ -63,6 +63,7 @@ describe("bridge protocol", () => {
       "save-settings",
       "agent-effective-view",
       "copy-agent-configuration",
+      "desktop-skills",
       "bulk-source-operation",
     ]);
 
