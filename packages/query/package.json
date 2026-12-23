@@ -6,6 +6,7 @@
   "main": "dist/index.js",
   "exports": {
     ".": "./dist/index.js",
+    "./invocation": "./dist/invocation.js",
     "./fork-audit": "./dist/fork-audit.js",
     "./codex-policy": "./dist/codex-policy.js",
     "./codex-yaml": "./dist/codex-yaml.js",

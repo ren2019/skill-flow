@@ -1,8 +1,47 @@
+import { createHash } from "node:crypto";
+import path from "node:path";
+import fs from "node:fs/promises";
 import type { StateStore } from "@skill-flow/storage/state-store";
 import {
   discoverParent, gitRef, objectId, ObservationError, readPointer, remote, subtree, validPath,
   type Platform, type Remote,
 } from "@skill-flow/integration/utils/fork-remote";
+
+export const auditConfigLimit = 65536;
+
+// Both desktop edits and audit reads must use the same trusted file and raw bytes.
+// Only an absent default permits automatic discovery. Never read from a checkout.
+export async function readAuditDocument(store: StateStore, sourceId: string, explicit?: string) {
+  const dir = path.join(store.rootPath, "upstreams");
+  const file = explicit ?? path.join(dir, createHash("sha256").update(sourceId).digest("hex") + ".json");
+  const trusted = (stat: import("node:fs").Stats) =>
+    !process.getuid || (stat.uid === process.getuid() && !(stat.mode & 0o022));
+  let stat;
+  try {
+    if (explicit === undefined) {
+      for (const parent of [store.rootPath, dir]) {
+        const entry = await fs.lstat(parent);
+        if (!entry.isDirectory() || !trusted(entry)) throw Error("unsafe-directory");
+      }
+    }
+    stat = await fs.lstat(file);
+  } catch (error) {
+    if (explicit === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") return { file, raw: null };
+    throw error;
+  }
+  if (!stat.isFile() || stat.nlink !== 1 || !trusted(stat) || stat.size > auditConfigLimit) throw Error("unsafe-config");
+  const handle = await fs.open(file, "r");
+  try {
+    const opened = await handle.stat();
+    if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw Error("redirected-config");
+    if (!trusted(opened) || opened.nlink !== 1 || opened.size > auditConfigLimit) throw Error("unsafe-config");
+    const raw = await handle.readFile("utf8");
+    if (Buffer.byteLength(raw) > auditConfigLimit) throw Error("oversized-config");
+    return { file, raw };
+  } finally {
+    await handle.close();
+  }
+}
 
 type Point = {
   name: string;
@@ -30,7 +69,7 @@ function parsePoint(input: unknown, named = false): Point {
     baseline: baseline ?? null, path: path ?? null };
 }
 
-function parseConfig(input: unknown, sourceId: string, locator: string) {
+export function parseConfig(input: unknown, sourceId: string, locator: string) {
   const row = record(input, ["sourceId", "locator", "platform", "upstream", "parentBaseline", "comparisons"]);
   if (row.sourceId !== sourceId || row.locator !== locator ||
       (row.upstream !== undefined && row.parentBaseline !== undefined)) throw Error("config-mismatch");
@@ -113,5 +152,9 @@ export async function auditFork(store: StateStore, sourceId: string, input?: unk
   const upstream = result.point ? await observe(result.point) : null;
   const comparisons = await Promise.all(config.comparisons.map(observe));
   const incomplete = !!result.reason || !!upstream?.reason || comparisons.some(item => item.reason !== null);
-  return { subscription, relationship: result.kind, reason: result.reason, upstream, comparisons, incomplete };
+  const changes = [...(upstream ? [upstream] : []), ...comparisons].map(point => point.change);
+  const verdict = incomplete
+    ? (changes.some(change => change !== "unknown") ? "partial" : "unavailable")
+    : (changes.includes("changed") ? "changed" : "unchanged");
+  return { verdict, subscription, relationship: result.kind, reason: result.reason, upstream, comparisons, incomplete };
 }

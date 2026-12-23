@@ -44,6 +44,7 @@ enum BridgeCommand: String, Codable, Sendable, CaseIterable {
     case saveSettings = "save-settings"
     case agentEffectiveView = "agent-effective-view"
     case copyAgentConfiguration = "copy-agent-configuration"
+    case desktopSkills = "desktop-skills"
     case bulkSourceOperation = "bulk-source-operation"
 }
 
@@ -72,6 +73,7 @@ extension BridgeCommand {
              .syncProjectScope,
              .setProjectSkillOverride,
              .copyAgentConfiguration,
+             .desktopSkills,
              .bulkSourceOperation:
             return .durableMutation
         case .saveSkillDocument:
@@ -106,6 +108,7 @@ extension BridgeCommand {
              .externalUpdate,
              .add,
              .checkUpdates,
+             .desktopSkills,
              .update:
             return true
         case .bootstrap,

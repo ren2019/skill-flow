@@ -1,11 +1,11 @@
-import fs from "node:fs/promises";
 import type { Command } from "commander";
 import { getStateRoot } from "@skill-flow/integration/utils/constants";
-import { auditFork } from "@skill-flow/query/fork-audit";
+import { auditFork, readAuditDocument } from "@skill-flow/query/fork-audit";
 import { StateStore } from "@skill-flow/storage/state-store";
 import { emitFailure, emitJsonSuccess } from "../io/output.js";
 
 function human(data: Awaited<ReturnType<typeof auditFork>>) {
+  console.log("Audit: " + data.verdict + (data.incomplete ? " (incomplete, exit 3)" : ""));
   const s = data.subscription;
   console.log(`Subscription ${s.sourceId} (${s.kind}) ${s.url ?? "-"} ref=${s.ref ?? "-"} installed=${s.installed ?? "-"}`);
   console.log(`Version ${s.version ?? "-"} mode=${s.versionMode ?? "-"} pinnedInList=${s.pinnedInList}`);
@@ -27,15 +27,17 @@ export function registerAudit(program: Command) {
     .action(async (sourceId: string, options: { config?: string; json?: boolean }) => {
       const command = "audit";
       try {
-        let config: unknown;
-        if (options.config !== undefined) {
-          const stat = await fs.lstat(options.config);
-          if (!stat.isFile() || stat.size > 65536) throw Error("invalid-config");
-          config = JSON.parse(await fs.readFile(options.config, "utf8"));
-        }
-        const data = await auditFork(new StateStore(getStateRoot()), sourceId, config);
+        const store = new StateStore(getStateRoot());
+        const { raw } = await readAuditDocument(store, sourceId, options.config);
+        const config: unknown = raw === null ? undefined : JSON.parse(raw);
+        const data = await auditFork(store, sourceId, config);
         const exitCode = data.incomplete ? 3 : 0;
-        if (options.json) emitJsonSuccess({ command, data, exitCode });
+        if (options.json) emitJsonSuccess({
+          command, data, exitCode,
+          meta: { partial: data.incomplete },
+          warnings: data.incomplete ? [{ code: "AUDIT_INCOMPLETE",
+            message: "Audit " + data.verdict + ". Check relationship and point reasons before drawing conclusions." }] : [],
+        });
         else {
           human(data);
           process.exitCode = exitCode;

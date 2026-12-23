@@ -1,3 +1,4 @@
+import { claudeCopy, invocationDoc, privateRecord } from "./invocation.js";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -15,7 +16,7 @@ const config = "agents/openai.yaml";
 const fingerprint = (dir: string) => hashDirectory(dir, { symlinkPolicy: "preserve-safe" });
 
 export type Replay = {
-  sourceId: string; leafId: string; target: string; mode: string; fields: string[];
+  harness?: "claude-code"; sourceId: string; leafId: string; target: string; mode: string; fields: string[];
   beforeHash: string; incomingHash: string; intentHash: string; output: string | null;
 };
 export type PolicyUpdateCheck = UpdateCheckResult & {
@@ -32,7 +33,7 @@ async function readIncoming(leaf: LeafRecord, root: string) {
     return null;
   });
   if (info && !info.isDirectory()) throw new Error("Unsafe incoming agents directory.");
-  return { text: await read(path.join(real, config)), hash: await fingerprint(real) };
+  return { markdown: await read(path.join(real,"SKILL.md")), text: await read(path.join(real, config)), hash: await fingerprint(real) };
 }
 
 export async function checkWithPolicies(
@@ -45,12 +46,17 @@ export async function checkWithPolicies(
       if (error.code !== "ENOENT") throw error;
       return [];
     });
-    if (!files.length) return service.check(options);
-    if ((await fs.lstat(dir)).isSymbolicLink()) throw new Error("Redirected policy directory.");
+    const claudeDir = path.dirname(await privateRecord(store, "claude-policies", ""));
+    const claude = await fs.readdir(claudeDir).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return [] as string[];
+    });
+    if (!files.length && !claude.length) return service.check(options);
+    if (files.length && (await fs.lstat(dir)).isSymbolicLink()) throw new Error("Redirected policy directory.");
     const state = await store.readStateReadonly();
     const affected = state?.lockFile.leafInventory.filter(leaf =>
       (!options.sourceIds?.length || options.sourceIds.includes(leaf.sourceId)) &&
-      files.includes(digest(leaf.id) + ".json")) ?? [];
+      [...files,...claude].includes(digest(leaf.id) + ".json")) ?? [];
     if (!affected.length) return service.check(options);
     const incoming = new Map<string, Awaited<ReturnType<typeof readIncoming>>>();
     const result = await service.check({
@@ -67,6 +73,32 @@ export async function checkWithPolicies(
     for (const leaf of affected) {
       const candidate = incoming.get(leaf.id);
       if (!candidate) throw new Error(leaf.id + ": missing or unreadable incoming Skill.");
+      const filename = digest(leaf.id) + ".json";
+      if (claude.includes(filename)) {
+        const c = await claudeCopy(store, leaf.id);
+        if (!c.saved || !candidate.markdown || (c.intent.sync && !files.includes(filename))) throw Error("Missing policy or Skill");
+        const next = invocationDoc(candidate.markdown, c.intent.overrides);
+        const previous = invocationDoc(c.base).declared;
+        for (const key of ["manual","auto"] as const) {
+          if (c.intent.overrides[key] !== undefined && next.flags[key] !== c.current[key] &&
+              next.declared[key] !== previous[key]) {
+            throw Error(leaf.id + ": upstream conflict on " + key);
+          }
+        }
+        if (c.intent.sync && next.flags.auto !== c.defaults.auto && c.intent.overrides.auto === undefined) {
+          throw Error(leaf.id + ": shared invocation default changed");
+        }
+        const target = path.dirname(c.file);
+        const beforeHash = await fingerprint(target);
+        replays.push({ harness:"claude-code", sourceId:leaf.sourceId, leafId:leaf.id, target, mode:"local",
+          fields:Object.keys(c.intent.overrides), beforeHash, incomingHash:candidate.hash, intentHash:digest(c.saved), output:next.rendered });
+        const item = result.data.items.find(row => row.sourceId === leaf.sourceId)!;
+        item.localChanges = item.localChanges.filter(change => !(change.scope === "global-target" &&
+          change.target === "claude-code" && change.leafId === leaf.id && change.path === target && change.currentHash === beforeHash));
+        if (item.status === "changed-here" && !item.localChanges.length) item.status = item.removed.length ? "upstream-removed" :
+          item.changed.length || item.added.length ? "update-available" : "up-to-date";
+      }
+      if (!files.includes(filename)) continue;
       const preview = await prepare(store, leaf.id, { harness: "codex" });
       const { intent, base, disk, expectedDisk, data, saved } = preview;
       if (!intent || !saved || data.conflict || disk !== expectedDisk) {
@@ -123,8 +155,8 @@ export async function stagePolicies(store: StateStore, actions: DeploymentAction
   };
   try {
     for (const replay of replays) {
-      const action = actions.find(a => a.target === "codex" && !a.projectId && a.leafId === replay.leafId);
-      const saved = await read(path.join(store.rootPath, "codex-policies", digest(replay.leafId) + ".json"));
+      const action = actions.find(a => a.target === (replay.harness ?? "codex") && !a.projectId && a.leafId === replay.leafId);
+      const saved = await read(await privateRecord(store, replay.harness ? "claude-policies" : "codex-policies", replay.leafId));
       if (!action || action.sourceId !== replay.sourceId || action.strategy !== "copy" ||
           !["noop", "update"].includes(action.kind) || action.targetPath !== replay.target ||
           action.relocateExternalToTargetPath || action.previousTargetPath ||
@@ -137,7 +169,7 @@ export async function stagePolicies(store: StateStore, actions: DeploymentAction
       const stage = path.join(dir, "copy");
       await fs.cp(action.sourcePath, stage, { recursive: true, verbatimSymlinks: true });
       if (await fingerprint(stage) !== replay.incomingHash) throw new Error("Incoming copy changed.");
-      const file = path.join(stage, config);
+      const file = path.join(stage, replay.harness ? "SKILL.md" : config);
       const parent = await fs.lstat(path.dirname(file)).catch(error => {
         if (error.code !== "ENOENT") throw error;
         return null;

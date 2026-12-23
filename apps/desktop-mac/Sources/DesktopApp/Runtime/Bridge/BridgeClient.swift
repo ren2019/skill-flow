@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -729,6 +730,23 @@ final class BridgeClient: @unchecked Sendable {
         return try await send(command: .checkUpdates, payload: payload)
     }
 
+    func skillRequest<T: Decodable & Sendable>(_ op: String, _ fields: [String: AnyCodable] = [:]) async throws -> T {
+        let reply = try await mutationCoordinator.runMutation {
+            try await self.send(command: .desktopSkills, payload: fields.merging(["op": AnyCodable(op)]) { _, new in new })
+        }
+        guard let data = reply.data?.value else { throw BridgeClientError.invalidResponse }
+        return try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: data))
+    }
+
+    @MainActor private static func confirmReplay(_ names: [String]) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "更新后保留本地设置？"
+        alert.informativeText = "将更新技能，再套用已核对的本地设置。若文件变化，将停止更新。\n" + names.joined(separator: "、")
+        alert.addButton(withTitle: "更新并保留")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
     func updateSources(_ sourceIds: [String]?, onProgress: UpdateProgressHandler? = nil) async throws -> BridgeResponse {
         try await mutationCoordinator.runMutation {
             var payload: [String: AnyCodable]
@@ -738,7 +756,30 @@ final class BridgeClient: @unchecked Sendable {
                 payload = ["sourceIds": AnyCodable([String]())]
             }
             if onProgress != nil { payload["reportProgress"] = AnyCodable(true) }
-            return try await self.send(command: .update, payload: payload, onProgress: onProgress)
+            do {
+                return try await self.send(command: .update, payload: payload, onProgress: onProgress)
+            } catch BridgeClientError.commandFailed(let message, let response) {
+                let code = response?.errors.first?.code
+                if code == "CODEX_REPLAY_BLOCKED" {
+                    throw BridgeClientError.commandFailed("本地设置与新版本无法安全合并，已停止。请核对来源与副本。", response: response)
+                }
+                guard code == "CODEX_REPLAY_CONFIRMATION_REQUIRED" else {
+                    throw BridgeClientError.commandFailed(message, response: response)
+                }
+                let snapshot = try await self.send(command: .desktopSkills, payload: [
+                    "op": AnyCodable("preview"), "sourceIds": AnyCodable(sourceIds ?? [])
+                ])
+                guard let result = snapshot.data?.value as? [String: Any],
+                      let replay = result["codexReplay"] as? [String: Any],
+                      let token = replay["confirmation"] as? String,
+                      let rows = replay["items"] as? [[String: Any]] else { throw BridgeClientError.invalidResponse }
+                let names = Set(rows.compactMap { $0["leafId"] as? String }).sorted()
+                guard !names.isEmpty, await Self.confirmReplay(names) else {
+                    throw BridgeClientError.commandFailed("已取消更新。")
+                }
+                payload["confirmPolicies"] = AnyCodable(token)
+                return try await self.send(command: .update, payload: payload, onProgress: onProgress)
+            }
         }
     }
 

@@ -1,3 +1,4 @@
+import { desktopSkills } from "./desktop-skills.js";
 import {
   BRIDGE_COMMAND_NAMES,
   buildBridgeResponse,
@@ -120,6 +121,14 @@ export function getBridgeCommandHandlerNames(): BridgeCommandName[] {
 }
 
 const bridgeCommandHandlers = {
+  "desktop-skills": async (app, request) => {
+    const payload = expectObjectPayload(request.payload, "desktop-skills");
+    if (payload.op === "preview") {
+      const ids = parseOptionalStringArray(payload.sourceIds,"sourceIds");
+      return runBridgeResult(request, () => app.previewUpdateCheck(ids?.length ? {sourceIds:ids} : {}));
+    }
+    return runBridgeValue(request, () => desktopSkills(payload));
+  },
   bootstrap: async (app, request) => {
     const payload = expectOptionalObject(request.payload, "bootstrap");
     const includeExternalCandidates = payload?.includeExternalCandidates === true;
@@ -395,6 +404,7 @@ const bridgeCommandHandlers = {
     const mode = parseOptionalUpdateMode(payload?.mode, "update.mode");
     const archive = parseOptionalArchiveMode(payload?.archive, "update.archive");
     const resolutions = parseOptionalUpdateResolutions(payload?.resolutions, "update.resolutions");
+    const confirmPolicies = expectOptionalString(payload?.confirmPolicies, "confirmPolicies", "update");
     const checkToken = expectOptionalString(payload?.checkToken, "checkToken", "update");
     // `checkToken` is part of the Bridge Protocol 1.0 request shape. updateSources always
     // re-runs its own update check under the mutation lock, so the token is forwarded for
@@ -403,6 +413,7 @@ const bridgeCommandHandlers = {
       ...(mode ? { mode } : {}),
       ...(archive ? { archive } : {}),
       ...(resolutions ? { resolutions } : {}),
+      ...(confirmPolicies ? { confirmPolicies } : {}),
       ...(checkToken ? { checkToken } : {}),
     }));
   },

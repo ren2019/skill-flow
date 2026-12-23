@@ -42,14 +42,14 @@ export async function replace(file: string, before: string | null, after: string
 }
 
 // A policy override has no authority to reconcile Markdown, scripts or other assets.
-async function content(root: string, dir = ""): Promise<string[]> {
+export async function content(root: string, dir = "", ignore = config): Promise<string[]> {
   const parts: string[] = [];
   for (const name of (await fs.readdir(path.join(root, dir))).sort()) {
     const rel = path.join(dir, name);
-    if (rel === config || rel === ".git") continue;
+    if (rel === ignore || rel === ".git") continue;
     const file = path.join(root, rel);
     const info = await fs.lstat(file);
-    if (info.isDirectory()) parts.push(...await content(root, rel));
+    if (info.isDirectory()) parts.push(...await content(root, rel, ignore));
     else if (info.isFile()) parts.push(JSON.stringify([rel, hash(await fs.readFile(file))]));
     else throw new Error("Linked or special Skill assets require review.");
   }
