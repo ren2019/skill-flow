@@ -109,6 +109,29 @@ describe.sequential("native skill controls", () => {
     } finally {vi.unstubAllEnvs();}
   });
 
+  test("a reviewed Git package never falls through to a provider or GUI install", async () => {
+    const home = await fs.realpath(sandbox.sandboxRoot);
+    const dir = path.join(home, ".config/skill-flow/packages");
+    await fs.mkdir(dir, { recursive: true });
+    const file = path.join(dir, "agent-reach.json");
+    const doc = { manager:"uv", managerSha256:"a".repeat(64), package:"agent-reach",
+      source:"git+ssh://git@example.test/team/fork.git@trunk", git:{module:"other",commit:"b".repeat(40)},
+      check:["tool","list","--show-paths"], install:[], update:[], skills:[],
+      cli:[{entry:"shell",name:"agent-reach",roots:[home]}] };
+    vi.stubEnv("HOME", home);
+    try {
+      await fs.writeFile(file, JSON.stringify(doc), { mode:0o600 });
+      for (const query of ["agent-reach", "https://github.com/Panniantong/Agent-Reach"]) {
+        const result = await desktopSkills({op:"tool", query, confirm:"stale", action:"install"});
+        expect(result).toMatchObject({matched:true,detail:expect.stringContaining(doc.source)});
+        expect(result).not.toHaveProperty("confirm");
+        expect(result).not.toHaveProperty("next");
+      }
+      await fs.writeFile(file, JSON.stringify({...doc,update:["tool","upgrade","agent-reach"]}));
+      await expect(desktopSkills({op:"tool", query:"agent-reach"})).rejects.toThrow();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   test("baseline unknown is independent of success, save is explicit and stale writes fail",async()=>{
     const {store}=await setup();
     const s=await store.readState();

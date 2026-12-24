@@ -10,6 +10,9 @@ const distRoot = path.join(cliRoot, "dist");
 
 await fs.rm(distRoot, { recursive: true, force: true });
 
+await fs.mkdir(distRoot, { recursive: true });
+await fs.copyFile(path.join(cliRoot, "src/git-package.py"), path.join(distRoot, "git-package.py"));
+
 await build({
   entryPoints: {
     cli: path.join(cliRoot, "src", "cli.tsx"),

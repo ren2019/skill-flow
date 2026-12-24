@@ -116,7 +116,7 @@ async function skillStatus(c: PackageConfig) {
       p.leafId === leafId && p.target === entry && p.targetPath === path.dirname(file?.path ?? ""));
     const linked = !!origin?.sha256 && !origin.problem && !file?.problem &&
       (file?.realPath === origin.realPath || (!!projection && file?.sha256 === origin.sha256));
-    return { entry, name, sourceId, leafId, private: row.private, lookup, sourceDigest: origin?.sha256 ?? null,
+    return { entry, name, sourceId, leafId, ...(c.git && { origin }), private: row.private, lookup, sourceDigest: origin?.sha256 ?? null,
       insideApp: !!c.app && [file, origin].some(item => item?.realPath && isPathInside(c.app!.path, item.realPath)),
       status: !row.private && (!file || file.problem === "missing-document") ? "guidance" :
         file?.problem ? "failed" : !linked || lookup.shadowed.length ? "unknown" : "linked",

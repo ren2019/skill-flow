@@ -70,7 +70,21 @@ export async function resolveTool(name: string) {
   return null;
 }
 
+// Recheck at execution too. A missing document after adoption must never
+// silently route an existing package to a built-in provider.
+export async function assertNoPackage(id: string, includeDocument = true) {
+  const home = os.homedir();
+  const paths = [path.join(home, ".local/state/skill-flow/git-packages", id, "installed.json")];
+  if (includeDocument) paths.push(path.join(home, ".config/skill-flow/packages", id + ".json"));
+  for (const file of paths) {
+    try { await fs.lstat(file); }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; throw e; }
+    throw Error("Review the external package configuration before using a built-in recipe.");
+  }
+}
+
 export async function planInstall(id: Provider, options: InstallOptions) {
+  await assertNoPackage(id);
   const project = options.scope === "project";
   if (project && (id !== "playwright" || options.part !== "skills" || !options.project)) {
     throw new Error("Project scope requires playwright --part skills --project <directory>.");
@@ -97,6 +111,7 @@ export async function planInstall(id: Provider, options: InstallOptions) {
 }
 
 export async function runInstall(plan: Awaited<ReturnType<typeof planInstall>>) {
+  await assertNoPackage(plan.provider);
   if (!plan.executable) throw new Error("Required installer unavailable.");
   const { stdout } = await promisify(execFile)(plan.executable, plan.args, {
     shell: false, timeout: 120_000, maxBuffer: 2 * 1024 * 1024, cwd: plan.cwd,

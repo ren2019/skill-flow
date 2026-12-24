@@ -33,7 +33,9 @@ describe.sequential("npm package", () => {
       encoding: "utf8",
       stdio: "pipe",
     });
-    const [{ filename }] = JSON.parse(packOutput) as [{ filename: string }];
+    // npm 12 keys the pack results by package name. Older npm returns an array.
+    const packed = JSON.parse(packOutput);
+    const { filename } = Array.isArray(packed) ? packed[0] : packed["skill-flow"];
     const tarballPath = path.join(cliRoot, filename);
     tempPaths.push(tarballPath);
 
@@ -64,6 +66,7 @@ describe.sequential("npm package", () => {
       "utf8",
     );
 
+    await expect(fs.stat(path.join(packedPackageRoot, "dist", "git-package.py"))).resolves.toBeTruthy();
     expect(packedCliEntry).not.toMatch(internalImportPattern);
     expect(packedBridgeEntry).not.toMatch(internalImportPattern);
     expect(packedDesktopBridgeEntry).not.toMatch(internalImportPattern);

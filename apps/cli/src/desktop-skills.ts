@@ -106,6 +106,8 @@ async function tool(store: StateStore, input: JsonObject) {
     if ((id && config.package !== id) || (ego && (config.package !== "ego-lite" || !config.app))) {
       throw Error("清单与工具名称不符。");
     }
+    if (config.git) return {...common,title,message:"此工具由指定 Git 来源管理。请在命令行核对提交和本地技能。",
+      detail:[config.source,"skill-flow external package "+docId+" --json"].join("\n")};
     if (!input.review) return {...common,title,message:"找到本地软件清单。先核对安装记录，不安装或更改文件。",
       detail:[doc.file,config.source,...checks(config).map(args=>[config.manager,...args].join(" "))].join("\n"),next:"核对安装记录",review};
     if (input.review!==review) throw Error("清单已更改，请重新核对。");

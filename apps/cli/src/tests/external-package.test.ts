@@ -96,6 +96,23 @@ describe.sequential("reviewed external package", () => {
     return launch;
   }
 
+  test("Git documents reject arbitrary transports, revisions, package aliases and uv overrides", async () => {
+    const fixture: PackageConfig = { manager:"uv", managerSha256:sha(fake), package:"fixture",
+      source:"git+https://example.test/team/tool.git@stable", git:{module:"demo",commit:"a".repeat(40)},
+      check:["tool","list","--show-paths"], install:[], update:[], skills:[],
+      cli:[{entry:"shell",name:"tool",roots:[client]}] };
+    await document(fixture);
+    expect(cli([]).config.git).toEqual(fixture.git);
+    for (const patch of [{source:"git+https://user:secret@example.test/tool.git@main"},
+      {source:"git+https://example.test/tool.git"}, {source:"git+file:///tmp/../tool.git@main"},
+      {source:"git+ext::cmd@main"}, {git:{module:"../tool",commit:"a".repeat(40)}},
+      {git:{module:"demo",commit:"main"}}, {package:"another"}, {update:["tool","upgrade","fixture"]}]) {
+      await document({...fixture,...patch});
+      cli([], 4);
+    }
+    await expect(fs.stat(path.join(home, "calls"))).rejects.toMatchObject({code:"ENOENT"});
+  });
+
   const recipes = [
     ["agent-reach", "agent-reach", "uv", "agent-reach"],
     ["lark", "@larksuite/cli", "npm", "lark-cli"],

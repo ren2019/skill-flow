@@ -62,6 +62,19 @@ describe.sequential("external program and Skill recipes", () => {
     await expect(fs.stat(sandbox.stateRoot)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  test("a package document or retained adoption blocks both fixed recipes", async () => {
+    const doc = path.join(home, ".config/skill-flow/packages/agent-reach.json");
+    const record = path.join(home, ".local/state/skill-flow/git-packages/agent-reach/installed.json");
+    for (const file of [doc, record]) {
+      await fs.mkdir(path.dirname(file), {recursive:true});
+      await fs.writeFile(file, "{}");
+      for (const part of ["program", "skills"]) {
+        cli(["install", "agent-reach", "--scope", "global", "--part", part], 2);
+      }
+      await fs.unlink(file);
+    }
+  });
+
   test("rejects arbitrary selections, PATH shadowing, unsupported scope and changed programs", async () => {
     const file = await fake("skills");
     await fs.writeFile(path.join(root, "skills"), "#!/bin/sh\nexit 42\n", { mode: 0o755 });
