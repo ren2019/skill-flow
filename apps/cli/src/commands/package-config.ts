@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { inspect } from "./external-check.js";
-import { resolveTool } from "./external-install.js";
+import { assertNoPackage, resolveTool } from "./external-install.js";
 
 type Entry = { entry: string; name: string; roots: string[] };
 export type PackageConfig = {
@@ -13,6 +13,7 @@ export type PackageConfig = {
   managerSha256: string;
   package: string;
   source: string;
+  git?: { commit: string; module: string; localOrigin?: string };
   install: string[];
   update: string[];
   check: string[];
@@ -40,10 +41,23 @@ function exact(args: unknown, ...allowed: string[][]) {
 // The reviewed document chooses argv, never an interpreter, shell string or
 // executable path. Restrict each transport to single-package operations.
 function validate(c: PackageConfig) {
-  keys(c, ["manager", "managerSha256", "package", "source", "install", "update", "check", "app", "cli", "skills"]);
+  keys(c, ["manager", "managerSha256", "package", "source", "git", "install", "update", "check", "app", "cli", "skills"]);
   const name = c.package;
   requireValid(text(name) && text(c.source) && text(c.managerSha256) && /^[a-f0-9]{64}$/.test(c.managerSha256));
-  if (c.manager === "brew") {
+  if (c.git !== undefined) {
+    keys(c.git, ["commit", "module", "localOrigin"]);
+    requireValid(c.manager === "uv" && !c.app && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) &&
+      text(c.git.commit) && /^[a-f0-9]{40}$/.test(c.git.commit) &&
+      text(c.git.module) && /^[a-zA-Z_]\w*$/.test(c.git.module));
+    const local = c.git.localOrigin;
+    requireValid(local === undefined || (text(local) && path.isAbsolute(local) && path.resolve(local) === local));
+    // Only canonical, explicit repositories and named branches. No user-supplied uv options.
+    requireValid(/^git\+(?:(?:https:\/\/|ssh:\/\/git@)[a-zA-Z0-9][\w.-]*|file:\/\/)(?:\/[\w.-]+)+\.git@[\w][\w./-]*$/.test(c.source)
+      && !c.source.includes("..") && !c.source.includes("/./"));
+    exact(c.install, []);
+    exact(c.update, []);
+    exact(c.check, ["tool", "list", "--show-paths"]);
+  } else if (c.manager === "brew") {
     requireValid(simple.test(name) && c.source === name && c.app);
     keys(c.app, ["path", "bundleId", "launcher"]);
     requireValid(text(c.app.path) && path.isAbsolute(c.app.path) && c.app.path.endsWith(".app") && path.resolve(c.app.path) === c.app.path &&
@@ -65,6 +79,7 @@ function validate(c: PackageConfig) {
     exact(c.check, ["tool", "list", "--show-paths"]);
   }
   requireValid(Array.isArray(c.cli) && Array.isArray(c.skills) && c.cli.length && c.cli.length + c.skills.length <= 64);
+  if (c.git) requireValid(c.cli.length === 1);
   for (const row of c.cli) keys(row, ["entry", "name", "roots"]);
   for (const row of c.skills) {
     keys(row, ["entry", "name", "roots", "sourceId", "leafId", "private"]);
@@ -89,6 +104,11 @@ export async function reviewedConfig(id: string) {
   const raw = await fs.readFile(file, "utf8");
   const config: PackageConfig = JSON.parse(raw);
   validate(config);
+  if (config.git) requireValid(config.package === id);
+  else if (config.manager === "uv") {
+    const canonical = config.package.toLowerCase().replace(/[._-]+/g, "-");
+    await assertNoPackage(canonical, canonical !== id);
+  }
   return { file, config, review: digest(raw) };
 }
 

@@ -165,3 +165,89 @@ Use `--running-version <version>` for a separately observed process version. A d
 from disk prompts a manual restart. Only the manager's outdated result can authorize an
 App update when its receipt and the disk agree. Self-update or receipt drift prompts
 manual reconciliation. The workflow never reads browser profiles or spaces.
+
+### Existing uv tools from Git
+
+Use a private document named after the normalized package, for example
+`~/.config/skill-flow/packages/demo-kit.json` with mode 0600. This opt-in
+workflow supports an existing Unix uv tool with one launcher, one Python
+package directory at repository root and a Git branch receipt. It requires
+Git, Python 3.11+ with tomllib, uv's default tools directory and a filesystem
+supporting atomic directory exchange. Substitute verified local values below.
+
+```json
+{
+  "manager": "uv",
+  "managerSha256": "<64 lowercase hex digits from the actual uv executable>",
+  "package": "demo-kit",
+  "source": "git+ssh://git@example.org/team/demo.git@stable",
+  "git": {"module": "widget", "commit": "<40 lowercase hex digits of the installed commit>"},
+  "install": [],
+  "update": [],
+  "check": ["tool", "list", "--show-paths"],
+  "cli": [{"entry":"shell","name":"demo","roots":["/example/.local/bin"]}],
+  "skills": []
+}
+```
+
+Keep all existing Skill rows, including private adaptations and links. Only use
+an empty array when there are no associated Skills. List every client to be
+protected. The checker reads the selected directories and their registered
+origins recursively. Nested links in Skill trees are unsupported.
+
+1. Save the old private document and CLI. Replace any machine-specific update
+   template with empty arrays as above. Pin the actual installed commit after
+   comparing its package files. For a non-editable local build with an existing
+   Git receipt, set `git.localOrigin` to the absolute path in the installed
+   direct_url.json file URL. This only identifies the initial installation.
+   Updates always fetch the declared source. Supported transports are
+   `git+https://`, `git+ssh://git@` and absolute `git+file://`, with an explicit
+   `.git@branch`. An SSH source can retain a matching HTTPS receipt on the same
+   host and path. No credentials or custom command templates are accepted.
+2. Inspect `skill-flow external package demo-kit --json`. Repeat with
+   `--review REVIEW --action adopt`. This fetches the branch into temporary
+   storage. Compare the source, receipt, expected commit, program and Skill
+   fingerprints before repeating with `--consent-adopt ADOPTION_CONSENT`.
+   Adoption records the existing environment under
+   `~/.local/state/skill-flow/git-packages/demo-kit/`. It leaves the uv
+   installation, Skill files, source locks and upstream audit baselines intact.
+3. Use the same review with `--action check` or `--action update`. Compare
+   `git.expected`, `git.target`, `git.tree`, `git.commits` and `git.changes`.
+   Inspect the full diff independently, including build hooks. Changes to
+   common build and dependency files, a non-fast-forward, failed fetch or
+   local drift block automatic updating. A new commit can have the same
+   version. A current installation receives no confirmation token.
+4. Repeat only the approved update with `--confirm CONFIRMATION`. The worker
+   revalidates the branch and local state under a package lock. It uses
+   offline uv with an exact commit from a private bare repository, copies
+   dependencies and the original receipt, verifies the staged module and
+   launcher, then exchanges environments. Build hooks run as the user.
+   Offline uv is not a sandbox. A cold build cache can block the operation.
+   Recheck the result with `--action check`. Verify the tool separately.
+   The bridge displays the configured Git source and directs changes to the
+   CLI. Fixed recipes stop on a same-name document or retained adoption.
+
+#### Recovery
+
+Stop concurrent maintenance. Preserve the transaction directory and the
+package state. A failed build leaves the active installation in place.
+After a failed postcheck the worker attempts an exchange back and verifies
+the original fingerprint. A consumed approval cannot be reused. On
+`rolled-back`, the previous directory now contains the failed candidate.
+On `recovery-required` or interruption, compare both trees, the receipt and
+direct_url.json with `plan.json` before taking any action.
+
+For manual rollback after success, verify that the live environment still
+matches installed.json and the returned backup matches `plan.installed`.
+Exchange these two directories atomically on the same volume, verify the old
+environment and restore only `plan.installed` as installed.json with mode
+0600. Keep the generation file and Git mirrors. Repeat the check. To withdraw
+adoption, archive the package-specific state and restore the prior document
+and CLI together after verifying the prior installation. Avoid deleting
+Skills or restoring unrelated state. The lock only coordinates this updater.
+Power loss, concurrent external writes and unsupported tool layouts require
+manual reconciliation.
+
+Run `python3 scripts/testing/git-package.py` after `npm run build` for an
+isolated local-repository exercise with real uv and an injected postcheck
+failure. It uses no registry dependencies.

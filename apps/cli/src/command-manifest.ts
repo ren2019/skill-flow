@@ -315,7 +315,7 @@ export const CLI_COMMAND_MANIFEST: readonly CliCommandSpec[] = [
     effect: "state-write",
     supportsJson: true,
     options: ["--action <name>", "--review <sha256>", "--running-version <version>", "--confirm <digest>", "--consent-adopt <digest>", "--json"],
-    notes: "Review first. Install and update require exact confirmation. Brew adoption requires separate consent.",
+    notes: "Review first. Install and update require exact confirmation. Adoption requires separate consent.",
   },
   {
     command: "external ego",

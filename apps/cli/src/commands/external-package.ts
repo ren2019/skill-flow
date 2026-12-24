@@ -1,3 +1,4 @@
+import { inspectGit, applyGit, GitPackageError } from "../git-package.js";
 import type { Command } from "commander";
 import { emitFailure, emitJsonSuccess } from "../io/output.js";
 import { checks, digest, managerPath, reviewedConfig, runManager } from "./package-config.js";
@@ -56,12 +57,15 @@ export async function packagePreview(id: string, options: Options) {
   if (review !== options.review) throw Error("Review the current local configuration first.");
   const executable = await managerPath(config);
   const before = await observe(config, executable, runningVersion);
-  const reason = decide(before, action);
-  const args = action === "adopt" ? ["install", "--cask", "--adopt", config.package] :
+  const inspected = config.git ? await inspectGit({ config, file, executable, action, before, review }) : undefined;
+  const reason = inspected?.reason ?? decide(before, action);
+  const args = inspected ? (action === "update" ? inspected.git.build : config.check) :
+    action === "adopt" ? ["install", "--cask", "--adopt", config.package] :
     action === "install" ? config.install : action === "update" ? config.update : config.check;
   const plan = { id, file, review, action, manager: config.manager, executable, args, package: config.package,
     source: config.source, scope: "global", components: { app: config.app, cli: config.cli, skills: config.skills },
-    impact: action === "adopt" ? "Ask Brew to register the existing App. Stop on refusal. No fallback." :
+    ...(inspected && { git: inspected.git }),
+    impact: inspected ? inspected.impact : action === "adopt" ? "Ask Brew to register the existing App. Stop on refusal. No fallback." :
       action === "check" ? "Read manager registration and local entries only." :
         "One external package operation. May download dependencies and run package installation hooks. Recheck every entry.",
     before, reason, ...assessment(before) };
@@ -77,7 +81,7 @@ export function registerPackage(external: Command) {
     .option("--review <sha256>", "Approve the exact local document for manager inspection")
     .option("--running-version <version>", "User-observed running App version, never an update trigger")
     .option("--confirm <digest>", "Approve an install or update preview")
-    .option("--consent-adopt <digest>", "Separately authorize Brew adoption of this existing App")
+    .option("--consent-adopt <digest>", "Separately authorize adoption of this existing App or Git installation")
     .option("--json", "Print JSON")
     .action(async (id: string, options: Options) => {
       const command = "external package";
@@ -100,7 +104,9 @@ export function registerPackage(external: Command) {
         const approval = consentAdopt ?? confirm;
         if (options.review === undefined && approval === undefined) {
           const document = await reviewedConfig(id);
-          return reply({ ...document, inspectionCommands: checks(document.config), result: "review-required" }, 0);
+          return reply({ ...document, inspectionCommands: checks(document.config),
+            ...(document.config.git && { inspectionImpact: "Fetch the configured Git branch into temporary storage and verify the installation and Skill trees." }),
+            result: "review-required" }, 0);
         }
         // Rebuild the plan on every invocation, including manager identity,
         // registration, App, client search order and source fingerprints.
@@ -111,10 +117,17 @@ export function registerPackage(external: Command) {
           return reply(plan, blocked ? 4 : plan.status === "partial" && plan.reason !== "ready" ? 3 : 0, plan.reason);
         }
         if (!approval || approval !== (plan.adoptionConsent ?? plan.confirmation) ||
-            (await reviewedConfig(id)).review !== plan.review) return reply(plan, 4, "Changed or unavailable plan.");
+            (await reviewedConfig(id)).review !== plan.review) return reply(
+              { ...plan, confirmation: null, adoptionConsent: null }, 4, "Changed or unavailable plan.");
+        if (config.git && plan.git) {
+          const {data, code} = await applyGit({ config, file: plan.file, executable: plan.executable,
+            action, before: plan.before, review: plan.review }, plan.git);
+          return reply(data, code, data.status);
+        }
         const {data, code} = await applyPackage(config, plan, action, options.runningVersion);
         return reply(data, code, code === 1 ? "Inspect the external owner for partial changes. No retry or cleanup." : "");
-      } catch {
+      } catch (error) {
+        if (error instanceof GitPackageError) return reply(null, 4, error.message);
         return reply(null, 4, "Check the local private configuration, review digest and package manager identity.");
       }
     });
@@ -122,6 +135,7 @@ export function registerPackage(external: Command) {
 
 export async function applyPackage(config: Awaited<ReturnType<typeof packagePreview>>["config"],
   plan: Awaited<ReturnType<typeof packagePreview>>["plan"], action: string, runningVersion?: string) {
+  if (config.git) throw Error("Git packages require a verified transaction.");
   let failed = false;
   try { await runManager(config, plan.executable, plan.args, true); }
   catch { failed = true; }
