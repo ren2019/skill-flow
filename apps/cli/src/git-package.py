@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 
@@ -106,8 +107,20 @@ class Package:
         return self.run('/usr/bin/git', '--git-dir', self.repo, '-c', 'http.followRedirects=false',
                         '-c', 'core.hooksPath=/dev/null', *args)
 
+    def read_branch(self, *args):
+        # Only retry transient SSH disconnects during reads of the same ref.
+        for attempt in range(5):
+            try:
+                return self.git(*args, self.remote, self.ref)
+            except subprocess.CalledProcessError as error:
+                transient = (b'Connection closed by ', b'Connection reset by ', b'kex_exchange_identification:')
+                if attempt == 4 or not self.remote.startswith('ssh://') or not any(
+                        marker in error.stderr for marker in transient):
+                    raise
+                time.sleep(0.25 * (attempt + 1))
+
     def head(self):
-        line = self.git('ls-remote', '--refs', self.remote, self.ref)
+        line = self.read_branch('ls-remote', '--refs')
         require(re.fullmatch(r'[a-f0-9]{40}\t' + re.escape(self.ref), line), 'Branch unavailable.')
         return line[:40]
 
@@ -189,7 +202,7 @@ class Package:
         src = baseline['commit'] if baseline else self.config['git']['commit']
         mirror = baseline['mirror'] if baseline else None
         self.git('check-ref-format', self.ref)
-        self.git('fetch', '--no-tags', '--no-recurse-submodules', self.remote, self.ref)
+        self.read_branch('fetch', '--no-tags', '--no-recurse-submodules')
         dst = self.git('rev-parse', 'FETCH_HEAD^{commit}')
         require(self.head() == dst, 'Branch moved during fetch.')
         self.git('merge-base', '--is-ancestor', self.config['git']['commit'], src)
