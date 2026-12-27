@@ -45,10 +45,12 @@ struct DependencyIndex: Decodable, Sendable {
 struct DependencyCheck: Decodable, Sendable {
     let instance, installation, update: String
     let current, latest, reason: String?
+    let located: Bool?
     var label: String {
         let status = ["installed": "已安装", "absent": "未安装", "failed": "核查失败"][installation] ?? "安装未知"
         let state = ["available": "可升级", "current": "最新", "ahead": "本地较新", "unmanaged": "未托管"][update] ?? "更新未知"
-        return [status, current ?? "版本未知", state, latest, "运行未验证"].compactMap { $0 }.joined(separator: "  ·  ")
+        let mismatch = located == false ? "命令路径未核实" : nil
+        return [status, current ?? "版本未知", state, latest, mismatch, "运行未验证"].compactMap { $0 }.joined(separator: "  ·  ")
     }
 }
 

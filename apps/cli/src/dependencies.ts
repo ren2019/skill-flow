@@ -4,7 +4,7 @@ import path from "node:path";
 import type { StateStore } from "@skill-flow/storage/state-store";
 import { dependencies, saveDependencies, type Dependencies, type Program } from "@skill-flow/storage/skill-dependencies";
 import { candidates, inspect } from "./commands/external-check.js";
-import { checks, digest, reviewedConfig, type PackageConfig } from "./commands/package-config.js";
+import { checks, digest, processRoots, reviewedConfig, type PackageConfig } from "./commands/package-config.js";
 
 export type Request = {
   action: string;
@@ -28,7 +28,8 @@ export async function installation(config: PackageConfig) {
   if (config.app) return instancePath(await fs.realpath(config.app.path));
   const instances = new Set<string>();
   for (const row of config.cli) {
-    const { selected } = await candidates(row.roots.map(root => path.join(root, row.name)), true);
+    const roots = config.useProcessPath ? processRoots() : row.roots;
+    const { selected } = await candidates(roots.map(root => path.join(root, row.name)), true);
     if (!selected?.realPath || selected.problem) throw Error("Cannot verify effective executable.");
     let file = selected.realPath;
     if (config.manager === "npm") {
@@ -47,7 +48,6 @@ export function attach(graph: Dependencies, identity: Omit<Program, "owner" | "u
   sourceId: string; leafId: string;
 }, role: string): void {
   if (role !== "primary" && role !== "companion") throw Error("Choose primary or companion.");
-  // A raw launcher must not create a second owner inside a registered bundle/package.
   const contains = (root: string, file: string) => file.startsWith(root + path.sep);
   let p = graph.programs.find(item => item.instance === identity.instance);
   if (!identity.document) {
@@ -95,7 +95,6 @@ export async function relationships(store: StateStore, q: Request) {
   }
   if (!q.skill) throw Error("Skill ID required.");
   if (q.action === "unlink") {
-    // Allow repairing stale edges even after a checkout loses a leaf.
     if (q.target && !q.program) {
       graph.links = graph.links.filter(l => l.from.leafId !== q.skill || l.to.leafId !== q.target);
     } else if (p && !q.target) {

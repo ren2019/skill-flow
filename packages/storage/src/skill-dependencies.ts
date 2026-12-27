@@ -6,7 +6,6 @@ export type SkillRef = { sourceId: string; leafId: string };
 export type Usage = SkillRef & { role: "primary" | "companion" };
 export type Program = {
   instance: string;
-  // Only a pointer and review pin. Never copy package recipes into the graph.
   document: string | null;
   review: string | null;
   owner: string;
@@ -74,7 +73,7 @@ export async function dependencies(root: string): Promise<Dependencies> {
   return graph;
 }
 
-// Call under StateStore.withMutationLock, including the preceding read.
+/** Hold StateStore.withMutationLock across the read and write. */
 export async function saveDependencies(root: string, graph: Dependencies) {
   validate(graph);
   const tmp = file(root) + "." + randomUUID();

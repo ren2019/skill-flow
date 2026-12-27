@@ -6,7 +6,7 @@ import { getStateRoot } from "@skill-flow/integration/utils/constants";
 import { isPathInside } from "@skill-flow/integration/utils/fs";
 import { StateStore } from "@skill-flow/storage/state-store";
 import { candidates, inspect } from "./external-check.js";
-import { checks, runManager, type PackageConfig } from "./package-config.js";
+import { checks, processRoots, runManager, type PackageConfig } from "./package-config.js";
 
 type Receipt = {
   state: "installed" | "absent" | "unknown" | "failed";
@@ -130,7 +130,7 @@ export async function observe(c: PackageConfig, executable: string, running?: st
   const owner = await receipt(c, executable);
   const app = c.app ? await appStatus(c.app, running) : null;
   const cli = await Promise.all(c.cli.map(async ({ name, entry, roots }) => {
-    const lookup = await candidates(roots.map(root => path.join(root, name)), true);
+    const lookup = await candidates((c.useProcessPath ? processRoots() : roots).map(root => path.join(root, name)), true);
     const file = lookup.selected;
     const expected = app ? app.launcher?.realPath : owner.bins[name];
     const matched = expected && file?.realPath === expected && owner.state === "installed";

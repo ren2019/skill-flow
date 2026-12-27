@@ -29,7 +29,7 @@ async function inspectProgram(p: Program, action: "check" | "update", confirm?: 
   let latest: string | null = null;
   let update = plan.git ? (plan.git.current ? "current" : "available") :
     before.owner.outdated === undefined ? "unknown" : before.owner.outdated ? "available" : "current";
-  let prefix: string | undefined;
+  let prefix = config.prefix;
   if (located && await installation(config) !== instance) throw Error("Installation moved.");
   if (config.manager === "npm" && located && current) {
     const disk = await verifyNpm(config, executable, instance);
@@ -48,7 +48,7 @@ async function inspectProgram(p: Program, action: "check" | "update", confirm?: 
     instance, document, owner, usages, manager: config.manager, package: config.package,
     installation: before.owner.state, current, latest, update, prefix, located,
     effective: before.cli.map(x => x.lookup.selected?.path ?? null), invocation: "unverified",
-    running: before.app?.running ?? null, reason: plan.reason,
+    running: before.app?.running ?? null, reason: located ? plan.reason : "cli-ownership-unverified",
   };
   if (action === "check") return { ...summary, checked: true };
   if (config.prefix && latest) plan.args = ["install", "-g", config.package + "@" + latest];

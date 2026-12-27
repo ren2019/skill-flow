@@ -12,6 +12,7 @@ export type PackageConfig = {
   manager: "brew" | "npm" | "uv";
   managerSha256: string;
   prefix?: string;
+  useProcessPath?: true;
   package: string;
   source: string;
   git?: { commit: string; module: string; localOrigin?: string };
@@ -42,7 +43,8 @@ function exact(args: unknown, ...allowed: string[][]) {
 // The reviewed document chooses argv, never an interpreter, shell string or
 // executable path. Restrict each transport to single-package operations.
 export function validate(c: PackageConfig) {
-  keys(c, ["manager", "prefix", "managerSha256", "package", "source", "git", "install", "update", "check", "app", "cli", "skills"]);
+  keys(c, ["manager", "prefix", "useProcessPath", "managerSha256", "package", "source", "git", "install", "update", "check", "app", "cli", "skills"]);
+  if (c.useProcessPath !== undefined) requireValid(c.useProcessPath === true && c.prefix);
   if (c.prefix !== undefined) {
     requireValid(c.manager === "npm" && text(c.prefix) && path.isAbsolute(c.prefix) && path.resolve(c.prefix) === c.prefix);
   }
@@ -97,6 +99,10 @@ export function validate(c: PackageConfig) {
       row.roots.every((root: unknown) => text(root) && path.isAbsolute(root)));
     ids.add(id);
   }
+}
+
+export function processRoots() {
+  return [...new Set(process.env.PATH?.split(path.delimiter).map(dir => path.resolve(dir)))];
 }
 
 export async function reviewedConfig(id: string) {

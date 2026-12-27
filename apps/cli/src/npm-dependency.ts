@@ -5,7 +5,7 @@ import type { StateStore } from "@skill-flow/storage/state-store";
 import { dependencies, saveDependencies } from "@skill-flow/storage/skill-dependencies";
 import { candidates, inspect } from "./commands/external-check.js";
 import { resolveTool } from "./commands/external-install.js";
-import { digest, runManager, validate, type PackageConfig } from "./commands/package-config.js";
+import { digest, processRoots, runManager, validate, type PackageConfig } from "./commands/package-config.js";
 import { observe } from "./commands/package-observation.js";
 import { attach, installation, type Request } from "./dependencies.js";
 
@@ -19,7 +19,6 @@ export function globalLayout(prefix: string, name: string) {
   };
 }
 
-// Only allow verified global packages, never an inferred prefix from a local node_modules.
 export async function verifyNpm(c: PackageConfig, executable: string, instance: string) {
   const prefix = (await runManager(c, executable, ["prefix", "-g"])).trim();
   if (!path.isAbsolute(prefix) || await fs.realpath(prefix) !== prefix ||
@@ -46,7 +45,8 @@ export async function adoptNpm(store: StateStore, q: Request) {
     manager: "npm", managerSha256: manager.sha256, prefix, package: q.npm, source: q.npm,
     install: ["install", "-g", q.npm], update: ["install", "-g", q.npm + "@latest"],
     check: ["ls", "-g", "--depth=0", "--json", "--long"], skills: [],
-    cli: [{ name: q.bin, entry: "shell", roots: q.roots ?? [...new Set((process.env.PATH ?? "").split(path.delimiter).filter(dir => path.isAbsolute(dir)))] }],
+    ...(!q.roots && { useProcessPath: true as const }),
+    cli: [{ name: q.bin, entry: "shell", roots: q.roots ?? processRoots() }],
   };
   validate(config);
   const instance = await installation(config);

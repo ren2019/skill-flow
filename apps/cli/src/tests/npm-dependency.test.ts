@@ -86,6 +86,14 @@ describe("npm dependencies", () => {
     await expect(dependencyRequest({...update,skill:"remio"})).rejects.toThrow(/owner/);
     const { confirmation } = await dependencyRequest(update) as {confirmation:string};
     expect(confirmation).toBeTruthy();
+    vi.stubEnv("PATH", second + "/bin");
+    await expect(dependencyRequest({...update,confirm:confirmation})).rejects.toThrow(/changed/);
+    expect(await calls()).not.toContain("install ");
+    expect(await dependencyRequest({action:"check",skill})).toMatchObject({checks:[
+      {prefix:first, located:false, effective:[second+"/bin/opencli"]},
+      {prefix:second, located:true},
+    ]});
+    vi.stubEnv("PATH", first + "/bin");
     await fs.writeFile(home+"/latest","3.0.0");
     await expect(dependencyRequest({...update,confirm:confirmation})).rejects.toThrow(/changed/);
     expect(await calls()).not.toContain("install ");

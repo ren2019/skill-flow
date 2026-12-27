@@ -285,7 +285,8 @@ uninstalls or deletes package documents. Relink an existing document after the l
 unlink. Transfer shared ownership and remove incoming and outgoing links before deletion.
 
 For npm, provide ordered absolute client directories with repeated `--root` or use
-the process PATH. Only canonical Unix global layouts with unambiguous launchers
+the process PATH. The default lookup follows the current PATH at each check and
+confirmation. Explicit roots keep their original order. Only canonical Unix global layouts with unambiguous launchers
 are supported. Windows shim execution is unavailable. Stable x.y.z releases can
 be compared automatically. An upgrade can run package hooks and may leave partial
 changes. Check the report for disk and launcher verification. No program invocation
