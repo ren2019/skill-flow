@@ -1,3 +1,4 @@
+import { removalConflict } from "@skill-flow/storage/skill-dependencies";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -299,6 +300,8 @@ export class SourceAuthorityService {
 
   private async removeSourceUnlocked(sourceIds: string[]): Promise<Result<{ removed: string[] }>> {
     const state = await this.options.stateStore.readState();
+    const conflict = await removalConflict(this.options.stateStore.rootPath, sourceIds);
+    if (conflict) return fail(conflict);
     const removed: string[] = [];
     const checkoutsToRemove: string[] = [];
     const nextManifestSources = [...state.manifest.sources];

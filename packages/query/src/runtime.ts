@@ -1,3 +1,4 @@
+import { dependencies, protectedSources } from "@skill-flow/storage/skill-dependencies";
 import fs from "node:fs/promises";
 import crypto from "node:crypto";
 import os from "node:os";
@@ -7058,6 +7059,7 @@ export class SkillFlowApp {
     const removedSourceIds: string[] = [];
     const warnings: Warning[] = [];
 
+    const protectedIds = protectedSources(await dependencies(this.stateStore.rootPath));
     for (const source of state.manifest.sources) {
       const lock = state.lockFile.sources[source.id];
       if (!lock || await pathExists(lock.localPath)) {
@@ -7071,6 +7073,10 @@ export class SkillFlowApp {
         continue;
       }
 
+      if (protectedIds.has(source.id)) {
+        warnings.push({ code: "SKILL_DEPENDENCIES_IN_USE", message: "Retained linked source " + source.id });
+        continue;
+      }
       removedSourceIds.push(source.id);
       warnings.push({
         code: "SOURCE_CHECKOUT_MISSING",
