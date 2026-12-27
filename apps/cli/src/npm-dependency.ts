@@ -3,9 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import type { StateStore } from "@skill-flow/storage/state-store";
 import { dependencies, saveDependencies } from "@skill-flow/storage/skill-dependencies";
-import { candidates, inspect } from "./commands/external-check.js";
+import { inspect } from "./commands/external-check.js";
 import { resolveTool } from "./commands/external-install.js";
-import { digest, processRoots, runManager, validate, type PackageConfig } from "./commands/package-config.js";
+import { digest, launcherLookup, processRoots, runManager, validate, type PackageConfig } from "./commands/package-config.js";
 import { observe } from "./commands/package-observation.js";
 import { attach, installation, type Request } from "./dependencies.js";
 
@@ -51,7 +51,7 @@ export async function adoptNpm(store: StateStore, q: Request) {
   validate(config);
   const instance = await installation(config);
   if (instance !== layout.instance) throw Error("First executable does not belong to this prefix.");
-  const lookup = await candidates(config.cli[0]!.roots.map(root => path.join(root, q.bin!)), true);
+  const lookup = await launcherLookup(config, config.cli[0]!);
   if (lookup.shadowed.length) throw Error("Conflicting executable search paths.");
   const manifest = JSON.parse(await fs.readFile(path.join(instance, "package.json"), "utf8"));
   if (manifest.name !== q.npm || typeof manifest.version !== "string") throw Error("Invalid package.");

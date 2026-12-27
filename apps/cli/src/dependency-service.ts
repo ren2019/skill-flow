@@ -51,6 +51,10 @@ async function inspectProgram(p: Program, action: "check" | "update", confirm?: 
     running: before.app?.running ?? null, reason: located ? plan.reason : "cli-ownership-unverified",
   };
   if (action === "check") return { ...summary, checked: true };
+  if (located && update === "current" && (config.manager === "npm" || plan.reason === "already-current")) {
+    if (confirm !== undefined) throw Error("Update unavailable or preview changed.");
+    return { ...summary, reason: "already-current", plan: null, confirmation: null };
+  }
   if (config.prefix && latest) plan.args = ["install", "-g", config.package + "@" + latest];
   const allowed = located && !!plan.confirmation && (config.manager !== "npm" || update === "available");
   const preview = { ...summary, plan: { ...plan, confirmation: null } };

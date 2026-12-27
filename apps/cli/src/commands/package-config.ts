@@ -3,8 +3,9 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
-import { inspect } from "./external-check.js";
+import { isDeepStrictEqual, promisify } from "node:util";
+import type { Observation } from "./package-observation.js";
+import { candidates, inspect } from "./external-check.js";
 import { assertNoPackage, resolveTool } from "./external-install.js";
 
 type Entry = { entry: string; name: string; roots: string[] };
@@ -102,7 +103,14 @@ export function validate(c: PackageConfig) {
 }
 
 export function processRoots() {
-  return [...new Set(process.env.PATH?.split(path.delimiter).map(dir => path.resolve(dir)))];
+  return [...new Set(process.env.PATH?.split(path.delimiter).map(dir =>
+    path.isAbsolute(dir) ? dir : path.format({ dir: process.cwd(), base: dir || "." })))];
+}
+
+export function launcherLookup(config: PackageConfig, entry: Entry) {
+  const roots = config.useProcessPath ? processRoots() : entry.roots;
+  // POSIX resolves symlinks before "..". path.join would erase both components.
+  return candidates(roots.map(dir => path.format({ dir, base: entry.name })), true);
 }
 
 export async function reviewedConfig(id: string) {
@@ -135,9 +143,27 @@ export async function managerPath(c: PackageConfig) {
   return executable;
 }
 
-export async function runManager(c: PackageConfig, executable: string, args: string[], write = false) {
+export class PackagePlanChanged extends Error {}
+
+async function matchesNpmTarget(c: PackageConfig, prefix: string, before: Observation) {
+  const instance = path.join(prefix, "lib/node_modules", c.package);
+  if (await fs.realpath(instance) !== instance) return false;
+  const pkg = JSON.parse(await fs.readFile(path.join(instance, "package.json"), "utf8"));
+  if (pkg.name !== c.package || pkg.version !== before.owner.version) return false;
+  const lookups = await Promise.all(c.cli.map(entry => launcherLookup(c, entry)));
+  return lookups.every((lookup, index) =>
+    lookup.selected?.realPath?.startsWith(instance + path.sep) && !lookup.selected.problem &&
+    !lookup.shadowed.length && isDeepStrictEqual(lookup, before.cli[index]?.lookup));
+}
+
+export async function runManager(c: PackageConfig, executable: string, args: string[],
+  write?: { action: string; before: Observation }) {
   if (await managerPath(c) !== executable) throw new Error("Manager changed.");
   const argv = c.prefix ? [...args, "--prefix", c.prefix] : args;
+  if (c.prefix && write?.action === "update" &&
+      !await matchesNpmTarget(c, c.prefix, write.before).catch(() => false)) {
+    throw new PackagePlanChanged("npm installation or launcher changed. Preview again.");
+  }
   const { stdout } = await promisify(execFile)(executable, argv, {
     shell: false, cwd: os.homedir(), timeout: write ? 120000 : 10000, maxBuffer: 4 * 1024 * 1024,
     env: { HOME: os.homedir(), CI: "1", PATH: [path.dirname(process.execPath), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(path.delimiter),

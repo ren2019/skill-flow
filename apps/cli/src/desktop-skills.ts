@@ -171,6 +171,10 @@ export async function desktopSkills(input: JsonObject) {
         .filter(key => input[key] !== undefined).map(key => [key, text(input[key])]));
       const data = await dependencyRequest({ action: text(input.action), ...fields });
       if ("confirmation" in data) {
+        if ("plan" in data && data.plan === null) {
+          return { confirmation: null, summary: [data.package, data.current, "已是最新，无需升级。"].join(" "),
+            details: JSON.stringify(data, null, 2) };
+        }
         const summary = "plan" in data
           ? [data.package, data.current, "→", data.latest ?? data.update, "\n", data.instance, "\n",
               data.plan.executable, ...data.plan.args, ...(data.prefix ? ["--prefix", data.prefix] : []),

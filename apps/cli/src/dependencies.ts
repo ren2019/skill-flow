@@ -3,8 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { StateStore } from "@skill-flow/storage/state-store";
 import { dependencies, saveDependencies, type Dependencies, type Program } from "@skill-flow/storage/skill-dependencies";
-import { candidates, inspect } from "./commands/external-check.js";
-import { checks, digest, processRoots, reviewedConfig, type PackageConfig } from "./commands/package-config.js";
+import { inspect } from "./commands/external-check.js";
+import { checks, digest, launcherLookup, reviewedConfig, type PackageConfig } from "./commands/package-config.js";
 
 export type Request = {
   action: string;
@@ -28,8 +28,7 @@ export async function installation(config: PackageConfig) {
   if (config.app) return instancePath(await fs.realpath(config.app.path));
   const instances = new Set<string>();
   for (const row of config.cli) {
-    const roots = config.useProcessPath ? processRoots() : row.roots;
-    const { selected } = await candidates(roots.map(root => path.join(root, row.name)), true);
+    const { selected } = await launcherLookup(config, row);
     if (!selected?.realPath || selected.problem) throw Error("Cannot verify effective executable.");
     let file = selected.realPath;
     if (config.manager === "npm") {

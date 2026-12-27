@@ -3,6 +3,7 @@ import path from "node:path";
 import { afterEach, expect, test, describe, vi } from "vitest";
 import { StateStore } from "@skill-flow/storage/state-store";
 import { dependencyRequest, withDependencyChecks } from "../dependency-service.js";
+import { desktopSkills } from "../desktop-skills.js";
 import { globalLayout } from "../npm-dependency.js";
 import { useSkillFlowSandbox } from "./test-helpers.js";
 
@@ -19,7 +20,11 @@ const pkg = JSON.parse(fs.readFileSync(manifest));
 switch(args[0]){
 case "prefix": console.log(prefix); break;
 case "ls": console.log(JSON.stringify({dependencies:{[pkg.name]:{...pkg,path:dir}}}));break;
-case "view": console.log(JSON.stringify(fs.readFileSync(home+"/latest","utf8"))); break;
+case "view":
+  if (fs.existsSync(home+"/swap")) fs.renameSync(home+"/swap",home+"/active");
+  if (fs.existsSync(home+"/conflict")) fs.renameSync(home+"/conflict",home+"/other/opencli");
+  console.log(JSON.stringify(fs.readFileSync(home+"/latest","utf8")));
+  break;
 case "install":
 if(args[2]!=="@example/opencli@2.0.0")process.exit(89);
 if(!fs.existsSync(home+"/noop"))fs.writeFileSync(manifest, JSON.stringify({...pkg,version:"2.0.0"}));break;
@@ -36,7 +41,7 @@ describe("npm dependencies", () => {
     });
   });
 
-  test("adopts only the selected prefix and rechecks each distinct instance once", async () => {
+  async function twoPrefixes() {
     const home = await fs.realpath(box.sandboxRoot);
     vi.stubEnv("HOME",home);
     const store = new StateStore(box.stateRoot);
@@ -47,8 +52,6 @@ describe("npm dependencies", () => {
       absolutePath: home, relativePath: ".", skillFilePath: "SKILL.md",
     }));
     await store.writeState(state);
-    const result = {ok:true, data:{items:[]}};
-    expect(await withDependencyChecks(result)).toBe(result);
     await fs.mkdir(home+"/.local/bin",{recursive:true});
     await fs.writeFile(home+"/.local/bin/npm",manager,{mode:0o700});
     const npm = "@example/opencli", bin = "opencli";
@@ -61,8 +64,55 @@ describe("npm dependencies", () => {
       await fs.writeFile(instance+"/cli.js","#!/bin/sh\nexit 98",{mode:0o700});
       await fs.symlink(instance+"/cli.js",prefix+"/bin/"+bin);
     }
-    vi.stubEnv("PATH",first+"/bin");
     const add = {action:"add",skill,npm,bin,prefix:first};
+    return { home, first, second, skill, npm, add };
+  }
+
+  test.each(["switch during view", "new conflict during view", "symlink followed by .."])(
+    "rejects a stale upgrade without writing either prefix: %s", async change => {
+      const { home, first, second, skill, npm, add } = await twoPrefixes();
+      const launcher = first + "/bin/opencli";
+      const alternate = second + "/bin/opencli";
+      await fs.mkdir(home + "/other");
+      await fs.symlink(first + "/bin", home + "/active");
+      const root = change === "symlink followed by .." ? first + "/bin" : home + "/active";
+      vi.stubEnv("PATH", [root, home + "/other"].join(path.delimiter));
+      await fs.writeFile(home + "/latest", "2.0.0");
+      const preview = await dependencyRequest(add) as { confirmation: string; document: string };
+      await dependencyRequest({ ...add, confirm: preview.confirmation });
+      const update = { action: "update", skill, program: preview.document };
+      const { confirmation } = await dependencyRequest(update) as { confirmation: string };
+      expect(confirmation).toBeTruthy();
+
+      if (change === "switch during view") {
+        await fs.symlink(second + "/bin", home + "/swap");
+      } else if (change === "new conflict during view") {
+        await fs.symlink(alternate, home + "/conflict");
+      } else {
+        await fs.mkdir(second + "/bin/nested");
+        await fs.symlink(second + "/bin/nested", root + "/alias");
+        vi.stubEnv("PATH", root + "/alias/.." + path.delimiter + home + "/other");
+      }
+      const snapshot = () => Promise.all([first, second].flatMap(prefix => [
+        fs.readFile(globalLayout(prefix, npm).instance + "/package.json"),
+        fs.readFile(prefix + "/bin/opencli"),
+        fs.readlink(prefix + "/bin/opencli"),
+      ]));
+      const before = await snapshot();
+      await expect(dependencyRequest({ ...update, confirm: confirmation })).rejects.toThrow(/changed/);
+      expect(await fs.readFile(home + "/calls", "utf8")).not.toMatch(/^(install|update) /m);
+      expect(await snapshot()).toEqual(before);
+      const selected = change === "new conflict during view" ? home + "/other" : process.env.PATH!.split(path.delimiter)[0];
+      expect(await fs.realpath(selected + "/opencli")).toBe(await fs.realpath(alternate));
+      expect(await fs.realpath(launcher)).not.toBe(await fs.realpath(alternate));
+    },
+  );
+
+  test("adopts only the selected prefix and rechecks each distinct instance once", async () => {
+    const { home, first, second, skill, npm, add } = await twoPrefixes();
+    const result = {ok:true, data:{items:[]}};
+    expect(await withDependencyChecks(result)).toBe(result);
+    vi.stubEnv("PATH",first+"/bin");
     await expect(dependencyRequest({...add,roots:[second+"/bin",first+"/bin"]})).rejects.toThrow(/prefix/);
     const preview = await dependencyRequest(add) as {confirmation:string; document:string};
     await expect(fs.stat(home+"/calls")).rejects.toThrow();
@@ -102,7 +152,13 @@ describe("npm dependencies", () => {
     await expect(dependencyRequest({...update,confirm:confirmation})).rejects.toThrow(/verification/);
     await fs.unlink(home+"/noop");
     expect(await dependencyRequest({...update,confirm:confirmation})).toMatchObject({version:"2.0.0"});
-    expect(await dependencyRequest(update)).toMatchObject({confirmation:null});
+    const installedCalls = (await calls()).match(/^install .*$/gm);
+    const current = await desktopSkills({ op: "dependencies", ...update });
+    expect(current).toMatchObject({ confirmation: null, summary: expect.stringContaining("已是最新，无需升级") });
+    expect(JSON.stringify(current)).not.toMatch(/\bready\b|install |2\.0\.0 → 2\.0\.0/);
+    expect(await dependencyRequest(update)).toMatchObject({ confirmation: null, reason: "already-current", plan: null });
+    await expect(dependencyRequest({ ...update, confirm: confirmation })).rejects.toThrow(/changed/);
+    expect((await calls()).match(/^install .*$/gm)).toEqual(installedCalls);
     const config = home + "/.config/skill-flow/packages/" + program + ".json";
     const raw = await fs.readFile(config, "utf8");
     await fs.writeFile(config, raw + " ");
