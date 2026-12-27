@@ -150,6 +150,8 @@ struct DetailScreen: View {
     @State private var isEditingTags = false
     @State private var noteDraft = ""
     @State private var noteKey = ""
+    @State private var dependencyIndex: DependencyIndex?
+    @State private var dependencyTab: String?
 
     private let detailHeaderMinHeight: CGFloat = DetailSidebarLayout.headerMinHeight
     private let detailToggleWidth: CGFloat = 34
@@ -207,6 +209,7 @@ struct DetailScreen: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .task(id: sourceId) {
                     await container.enterDetail(sourceId: sourceId)
+                    dependencyIndex = try? await DependencyIndex.load(bridge)
                 }
                 .task(id: container.detailRevision) {
                     await controls.refresh(bridge)
@@ -501,12 +504,16 @@ struct DetailScreen: View {
             VStack(alignment: .leading, spacing: 10) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        documentTabChip(title: "依赖", isSelected: dependencyTab == skill.id, externalURL: nil) {
+                            dependencyTab = skill.id
+                        }
                         ForEach(skill.documents) { document in
                             documentTabChip(
                                 title: Self.localizedDocumentTitle(document, locale: locale),
-                                isSelected: selectedSkillDocument?.id == document.id,
+                                isSelected: dependencyTab != skill.id && selectedSkillDocument?.id == document.id,
                                 externalURL: document.externalURL
                             ) {
+                                dependencyTab = nil
                                 scheduleSkillDocumentSelection(skillId: skill.id, documentId: document.id)
                             }
                         }
@@ -514,7 +521,9 @@ struct DetailScreen: View {
                 }
 
                 detailContentCard {
-                    if isDocumentLoading {
+                    if dependencyTab == skill.id {
+                        SkillDependencyPage(bridge: bridge, id: skill.id, index: $dependencyIndex).id(skill.id)
+                    } else if isDocumentLoading {
                         detailDocumentLoadingPlaceholder()
                     } else if let document = selectedSkillDocument {
                         if let resolvedDocument = resolvedSkillDocument(sourceId: groupId, document: document) {
@@ -949,6 +958,9 @@ struct DetailScreen: View {
                         }
                     }
 
+                    if let summary = dependencyIndex?.summary(skill.id) {
+                        Text(summary).font(.caption).foregroundStyle(.secondary)
+                    }
                     let items = DetailInfoLayout.headerItems(version: skill.version, documentContent: skill.documentContent, locale: locale)
                     let modified = controls.modified[groupId]?.contains(skill.id) == true
                     ViewThatFits(in: .horizontal) {

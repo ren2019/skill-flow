@@ -29,6 +29,7 @@ import {
   projectRecordFields,
   toCompactListItem,
 } from "./views/agent-views.js";
+import { registerDependencies } from "./commands/dependencies.js";
 import { registerExternalCommands } from "./commands/external.js";
 import { registerAudit } from "./commands/audit.js";
 import { registerPolicy } from "./commands/codex-policy.js";
@@ -244,6 +245,7 @@ const externalProgram = program
   .description("Inspect and update externally managed skill sources");
 
 registerExternalCommands(externalProgram);
+registerDependencies(program);
 
 externalProgram
   .command("status")

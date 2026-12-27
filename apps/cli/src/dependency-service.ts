@@ -36,7 +36,8 @@ async function inspectProgram(p: Program, action: "check" | "update", confirm?: 
     if (disk.version !== current) throw Error("npm version disagrees with disk.");
     prefix = disk.prefix;
     try {
-      const value = JSON.parse(await runManager(config, executable, ["view", config.package + "@latest", "version", "--json"]));
+      const raw = JSON.parse(await runManager(config, executable, ["view", config.package + "@latest", "version", "--json"]));
+      const value = Array.isArray(raw) && raw.length === 1 ? raw[0] : raw;
       if (typeof value === "string") {
         update = compare(current, value);
         if (update !== "unknown") latest = value;
@@ -49,7 +50,7 @@ async function inspectProgram(p: Program, action: "check" | "update", confirm?: 
     effective: before.cli.map(x => x.lookup.selected?.path ?? null), invocation: "unverified",
     running: before.app?.running ?? null, reason: plan.reason,
   };
-  if (action === "check") return summary;
+  if (action === "check") return { ...summary, checked: true };
   if (config.prefix && latest) plan.args = ["install", "-g", config.package + "@" + latest];
   const allowed = located && !!plan.confirmation && (config.manager !== "npm" || update === "available");
   const preview = { ...summary, plan: { ...plan, confirmation: null } };

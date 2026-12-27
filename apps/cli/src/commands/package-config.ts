@@ -93,7 +93,7 @@ export function validate(c: PackageConfig) {
   for (const row of [...c.cli, ...c.skills]) {
     const id = JSON.stringify(["leafId" in row, row.entry, row.name]);
     requireValid(text(row.entry) && text(row.name) && simple.test(row.name) && !ids.has(id) &&
-      Array.isArray(row.roots) && row.roots.length && row.roots.length <= 32 &&
+      Array.isArray(row.roots) && row.roots.length && row.roots.length <= (c.prefix ? 128 : 32) &&
       row.roots.every((root: unknown) => text(root) && path.isAbsolute(root)));
     ids.add(id);
   }

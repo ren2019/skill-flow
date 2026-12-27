@@ -70,6 +70,8 @@ describe("npm dependencies", () => {
     await dependencyRequest({...add,confirm:preview.confirmation});
     const program = preview.document;
     await dependencyRequest({action:"link",skill:"remio",program});
+    await dependencyRequest({action:"add",skill:"remio",program:first+"/bin/opencli"});
+    expect(await dependencyRequest({action:"list"})).toMatchObject({programs:[{document:program,owner:skill}]});
     const other = await dependencyRequest({...add,prefix:second,roots:[second+"/bin"]}) as {confirmation:string};
     await dependencyRequest({...add,prefix:second,roots:[second+"/bin"],confirm:other.confirmation});
     await fs.writeFile(home+"/latest","2.0.0");
@@ -93,6 +95,19 @@ describe("npm dependencies", () => {
     await fs.unlink(home+"/noop");
     expect(await dependencyRequest({...update,confirm:confirmation})).toMatchObject({version:"2.0.0"});
     expect(await dependencyRequest(update)).toMatchObject({confirmation:null});
+    const config = home + "/.config/skill-flow/packages/" + program + ".json";
+    const raw = await fs.readFile(config, "utf8");
+    await fs.writeFile(config, raw + " ");
+    const previous = await calls();
+    await expect(dependencyRequest(update)).rejects.toThrow(/Review/);
+    const reportAfter = await dependencyRequest({ action: "check", skill: "remio" });
+    expect(reportAfter).toMatchObject({ checks: [{ installation: "unknown", update: "unknown" }] });
+    expect(await calls()).toEqual(previous);
+    await fs.writeFile(config, raw);
+    await dependencyRequest({action:"transfer",skill,program,target:"remio"});
+    await dependencyRequest({action:"unlink",skill,program});
+    expect(await dependencyRequest({action:"usages",program})).toMatchObject({owner:"remio"});
+    expect(await fs.readFile(config, "utf8")).toEqual(raw);
     expect(await fs.readFile(path.join(globalLayout(second,npm).instance,"package.json"),"utf8")).toContain("1.0.0");
   });
 });

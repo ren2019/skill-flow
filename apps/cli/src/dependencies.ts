@@ -1,3 +1,4 @@
+import os from "node:os";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { StateStore } from "@skill-flow/storage/state-store";
@@ -44,9 +45,17 @@ export async function installation(config: PackageConfig) {
 
 export function attach(graph: Dependencies, identity: Omit<Program, "owner" | "usages">, skill: {
   sourceId: string; leafId: string;
-}, role: string) {
+}, role: string): void {
   if (role !== "primary" && role !== "companion") throw Error("Choose primary or companion.");
+  // A raw launcher must not create a second owner inside a registered bundle/package.
+  const contains = (root: string, file: string) => file.startsWith(root + path.sep);
   let p = graph.programs.find(item => item.instance === identity.instance);
+  if (!identity.document) {
+    const managed = graph.programs.find(item => item.document && contains(item.instance, identity.instance));
+    if (managed) return attach(graph, managed, skill, role);
+  } else if (graph.programs.some(item => !item.document && contains(identity.instance, item.instance))) {
+    throw Error("Unlink the local executable before adopting its package.");
+  }
   if (!p) {
     p = { ...identity, owner: skill.leafId, usages: [] };
     graph.programs.push(p);
@@ -75,11 +84,13 @@ export async function relationships(store: StateStore, q: Request) {
     return p;
   }
   if (q.action === "list") {
+    const files = await fs.readdir(path.join(os.homedir(), ".config/skill-flow/packages")).catch(() => []);
+    const documents = files.filter(x => /^[a-z0-9][a-z0-9._+-]*\.json$/i.test(x)).map(x => x.slice(0, -5));
     return {
       choices,
       programs: graph.programs.filter(x => !q.skill || x.usages.some(u => u.leafId === q.skill)),
       links: graph.links.filter(l => !q.skill || l.from.leafId === q.skill || l.to.leafId === q.skill),
-      available: graph.programs.map(x => x.document ?? x.instance),
+      available: [...new Set([...graph.programs.map(x => x.document ?? x.instance), ...documents])],
     };
   }
   if (!q.skill) throw Error("Skill ID required.");
@@ -106,6 +117,9 @@ export async function relationships(store: StateStore, q: Request) {
         graph.links.push({ from: skill, to });
       }
     } else if (q.action === "link" && p && !q.target) {
+      if (q.confirm !== undefined || (p.document && (await reviewedConfig(p.document)).review !== p.review)) {
+        throw Error("Reference changed. Review the original package.");
+      }
       attach(graph, p, skill, role);
     } else if ((q.action === "add" || q.action === "link") && q.program && !q.target) {
       if (path.isAbsolute(q.program)) {

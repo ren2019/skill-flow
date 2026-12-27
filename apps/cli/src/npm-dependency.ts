@@ -59,6 +59,12 @@ export async function adoptNpm(store: StateStore, q: Request) {
   const known = graph.programs.find(p => p.instance === instance);
   if (known) throw Error("Already tracked. Link " + (known.document ?? instance));
   const document = "npm-" + digest(instance).slice(0, 24);
+  const dir = path.join(await fs.realpath(os.homedir()), ".config/skill-flow/packages");
+  const file = path.join(dir, document + ".json");
+  if (await fs.lstat(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  })) throw Error("Existing package record. Link " + document);
   const skill = { sourceId: leaf.sourceId, leafId: leaf.id };
   const role = q.role ?? "companion";
   const preview = { document, instance, skill, role, executable, config, current: manifest.version, lookup,
@@ -72,10 +78,8 @@ export async function adoptNpm(store: StateStore, q: Request) {
       before.cli.some(x => x.status !== "located")) throw Error("Unverified npm receipt or conflicting lookup.");
   const raw = JSON.stringify(config, null, 2) + "\n";
   attach(graph, { instance, document, review: digest(raw) }, skill, role);
-  const dir = path.join(await fs.realpath(os.homedir()), ".config/skill-flow/packages");
   await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   if (await fs.realpath(dir) !== dir) throw Error("Unsafe package directory.");
-  const file = path.join(dir, document + ".json");
   await fs.writeFile(file, raw, { flag: "wx", mode: 0o600 });
   try { await saveDependencies(store.rootPath, graph); }
   catch (e) {
