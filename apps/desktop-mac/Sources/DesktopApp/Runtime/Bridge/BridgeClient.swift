@@ -47,6 +47,7 @@ enum BridgeClientError: Error, LocalizedError {
 }
 
 final class BridgeClient: @unchecked Sendable {
+    let dependencyChecks = DependencyChecks()
     static let desktopPrerequisitesURL = URL(string: "https://github.com/VintLin/skill-flow#desktop-prerequisites")!
 
     private enum ProcessExitOutcome {
@@ -727,7 +728,12 @@ final class BridgeClient: @unchecked Sendable {
         var payload: [String: AnyCodable] = ["forceScan": AnyCodable(forceScan)]
         if let sourceIds { payload["sourceIds"] = AnyCodable(sourceIds) }
         if let projectIds { payload["projectIds"] = AnyCodable(projectIds) }
-        return try await send(command: .checkUpdates, payload: payload)
+        let reply = try await send(command: .checkUpdates, payload: payload)
+        let data = reply.data?.value as? [String: Any]
+        let rows = data?["dependencies"] as? [[String: Any]] ?? []
+        let checks = try JSONDecoder().decode([DependencyCheck].self, from: JSONSerialization.data(withJSONObject: rows))
+        await MainActor.run { dependencyChecks.rows = checks }
+        return reply
     }
 
     func skillRequest<T: Decodable & Sendable>(_ op: String, _ fields: [String: AnyCodable] = [:]) async throws -> T {

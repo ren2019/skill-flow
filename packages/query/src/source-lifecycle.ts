@@ -1,3 +1,4 @@
+import { removalConflict } from "@skill-flow/storage/skill-dependencies";
 import { stagePolicies, type Replay } from "./codex-update.js";
 import path from "node:path";
 import type {
@@ -140,6 +141,8 @@ export class SourceLifecycle {
       sourceAuthorityService,
     } = this.dependencies;
     const state = await stateStore.readState();
+    const conflict = await removalConflict(stateStore.rootPath, sourceIds);
+    if (conflict) return fail(conflict);
     const warnings: string[] = [];
     const removedRefs = sourceIds
       .map((sourceId) => state.manifest.sources.find((source) => source.id === sourceId))

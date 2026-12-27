@@ -3,14 +3,17 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
-import { inspect } from "./external-check.js";
+import { isDeepStrictEqual, promisify } from "node:util";
+import type { Observation } from "./package-observation.js";
+import { candidates, inspect } from "./external-check.js";
 import { assertNoPackage, resolveTool } from "./external-install.js";
 
 type Entry = { entry: string; name: string; roots: string[] };
 export type PackageConfig = {
   manager: "brew" | "npm" | "uv";
   managerSha256: string;
+  prefix?: string;
+  useProcessPath?: true;
   package: string;
   source: string;
   git?: { commit: string; module: string; localOrigin?: string };
@@ -40,8 +43,12 @@ function exact(args: unknown, ...allowed: string[][]) {
 
 // The reviewed document chooses argv, never an interpreter, shell string or
 // executable path. Restrict each transport to single-package operations.
-function validate(c: PackageConfig) {
-  keys(c, ["manager", "managerSha256", "package", "source", "git", "install", "update", "check", "app", "cli", "skills"]);
+export function validate(c: PackageConfig) {
+  keys(c, ["manager", "prefix", "useProcessPath", "managerSha256", "package", "source", "git", "install", "update", "check", "app", "cli", "skills"]);
+  if (c.useProcessPath !== undefined) requireValid(c.useProcessPath === true && c.prefix);
+  if (c.prefix !== undefined) {
+    requireValid(c.manager === "npm" && text(c.prefix) && path.isAbsolute(c.prefix) && path.resolve(c.prefix) === c.prefix);
+  }
   const name = c.package;
   requireValid(text(name) && text(c.source) && text(c.managerSha256) && /^[a-f0-9]{64}$/.test(c.managerSha256));
   if (c.git !== undefined) {
@@ -89,10 +96,21 @@ function validate(c: PackageConfig) {
   for (const row of [...c.cli, ...c.skills]) {
     const id = JSON.stringify(["leafId" in row, row.entry, row.name]);
     requireValid(text(row.entry) && text(row.name) && simple.test(row.name) && !ids.has(id) &&
-      Array.isArray(row.roots) && row.roots.length && row.roots.length <= 32 &&
+      Array.isArray(row.roots) && row.roots.length && row.roots.length <= (c.prefix ? 128 : 32) &&
       row.roots.every((root: unknown) => text(root) && path.isAbsolute(root)));
     ids.add(id);
   }
+}
+
+export function processRoots() {
+  return [...new Set(process.env.PATH?.split(path.delimiter).map(dir =>
+    path.isAbsolute(dir) ? dir : path.format({ dir: process.cwd(), base: dir || "." })))];
+}
+
+export function launcherLookup(config: PackageConfig, entry: Entry) {
+  const roots = config.useProcessPath ? processRoots() : entry.roots;
+  // POSIX resolves symlinks before "..". path.join would erase both components.
+  return candidates(roots.map(dir => path.format({ dir, base: entry.name })), true);
 }
 
 export async function reviewedConfig(id: string) {
@@ -125,9 +143,28 @@ export async function managerPath(c: PackageConfig) {
   return executable;
 }
 
-export async function runManager(c: PackageConfig, executable: string, args: string[], write = false) {
+export class PackagePlanChanged extends Error {}
+
+async function matchesNpmTarget(c: PackageConfig, prefix: string, before: Observation) {
+  const instance = path.join(prefix, "lib/node_modules", c.package);
+  if (await fs.realpath(instance) !== instance) return false;
+  const pkg = JSON.parse(await fs.readFile(path.join(instance, "package.json"), "utf8"));
+  if (pkg.name !== c.package || pkg.version !== before.owner.version) return false;
+  const lookups = await Promise.all(c.cli.map(entry => launcherLookup(c, entry)));
+  return lookups.every((lookup, index) =>
+    lookup.selected?.realPath?.startsWith(instance + path.sep) && !lookup.selected.problem &&
+    !lookup.shadowed.length && isDeepStrictEqual(lookup, before.cli[index]?.lookup));
+}
+
+export async function runManager(c: PackageConfig, executable: string, args: string[],
+  write?: { action: string; before: Observation }) {
   if (await managerPath(c) !== executable) throw new Error("Manager changed.");
-  const { stdout } = await promisify(execFile)(executable, args, {
+  const argv = c.prefix ? [...args, "--prefix", c.prefix] : args;
+  if (c.prefix && write?.action === "update" &&
+      !await matchesNpmTarget(c, c.prefix, write.before).catch(() => false)) {
+    throw new PackagePlanChanged("npm installation or launcher changed. Preview again.");
+  }
+  const { stdout } = await promisify(execFile)(executable, argv, {
     shell: false, cwd: os.homedir(), timeout: write ? 120000 : 10000, maxBuffer: 4 * 1024 * 1024,
     env: { HOME: os.homedir(), CI: "1", PATH: [path.dirname(process.execPath), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(path.delimiter),
       HOMEBREW_NO_AUTO_UPDATE: "1", HOMEBREW_NO_INSTALL_UPGRADE: "1", HOMEBREW_NO_INSTALL_CLEANUP: "1", HOMEBREW_NO_ANALYTICS: "1",

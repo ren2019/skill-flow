@@ -1,7 +1,7 @@
 import { inspectGit, applyGit, GitPackageError } from "../git-package.js";
 import type { Command } from "commander";
 import { emitFailure, emitJsonSuccess } from "../io/output.js";
-import { checks, digest, managerPath, reviewedConfig, runManager } from "./package-config.js";
+import { checks, digest, managerPath, PackagePlanChanged, reviewedConfig, runManager } from "./package-config.js";
 import { observe, type Observation } from "./package-observation.js";
 
 type Options = { action: string; review?: string; confirm?: string; consentAdopt?: string; runningVersion?: string; json?: boolean };
@@ -62,7 +62,7 @@ export async function packagePreview(id: string, options: Options) {
   const args = inspected ? (action === "update" ? inspected.git.build : config.check) :
     action === "adopt" ? ["install", "--cask", "--adopt", config.package] :
     action === "install" ? config.install : action === "update" ? config.update : config.check;
-  const plan = { id, file, review, action, manager: config.manager, executable, args, package: config.package,
+  const plan = { id, file, review, action, ...(config.prefix && { prefix: config.prefix }), manager: config.manager, executable, args, package: config.package,
     source: config.source, scope: "global", components: { app: config.app, cli: config.cli, skills: config.skills },
     ...(inspected && { git: inspected.git }),
     impact: inspected ? inspected.impact : action === "adopt" ? "Ask Brew to register the existing App. Stop on refusal. No fallback." :
@@ -137,8 +137,12 @@ export async function applyPackage(config: Awaited<ReturnType<typeof packagePrev
   plan: Awaited<ReturnType<typeof packagePreview>>["plan"], action: string, runningVersion?: string) {
   if (config.git) throw Error("Git packages require a verified transaction.");
   let failed = false;
-  try { await runManager(config, plan.executable, plan.args, true); }
-  catch { failed = true; }
+  try {
+    await runManager(config, plan.executable, plan.args, plan);
+  } catch (error) {
+    if (error instanceof PackagePlanChanged) throw error;
+    failed = true;
+  }
   const after = await observe(config, plan.executable, runningVersion);
   const assessmentAfter = assessment(after);
   if (action === "update" && assessmentAfter.status !== "failed" &&

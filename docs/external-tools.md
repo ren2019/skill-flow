@@ -251,3 +251,49 @@ manual reconciliation.
 Run `python3 scripts/testing/git-package.py` after `npm run build` for an
 isolated local-repository exercise with real uv and an injected postcheck
 failure. It uses no registry dependencies.
+
+## Skill dependencies
+
+Use `skill-flow dependencies list --json` (alias `deps`) to find valid leaf IDs, existing
+package document IDs and instance paths. In the Mac app open a Skill and select **依赖**.
+Associations live in the local state root's `skill-dependencies.json` under the same
+mutation lock as source deletion. Nothing is written into the Skill. The first link
+becomes the maintenance owner. Roles are per Skill and multiple primaries are allowed.
+
+```sh
+skill-flow deps add --skill team:writer --npm @example/tool --bin tool --prefix "$HOME/tools" --root "$HOME/tools/bin" --json
+# Review the manager path, hash, lookup, package version and prefix before registration.
+skill-flow deps add --skill team:writer --npm @example/tool --bin tool --prefix "$HOME/tools" --root "$HOME/tools/bin" --confirm DIGEST
+skill-flow deps link --skill team:reader --program DOCUMENT --role primary
+skill-flow deps link --skill team:reader --target team:writer
+skill-flow deps usages --program DOCUMENT
+skill-flow deps check --skill team:reader
+skill-flow deps update --skill team:writer --program DOCUMENT
+skill-flow deps update --skill team:writer --program DOCUMENT --confirm DIGEST
+skill-flow deps transfer --skill team:writer --program DOCUMENT --target team:reader
+skill-flow deps unlink --skill team:writer --program DOCUMENT
+skill-flow deps unlink --skill team:reader --target team:writer
+```
+
+Each command accepts `--json`. Use `--program /absolute/executable` for an unmanaged
+file. For a previously reviewed package use its document ID. The first link previews
+the configuration and requires repeating with `--confirm` to allow future inspections.
+Subsequent links reuse that reference. Only link trusted records. Inspections can
+invoke pinned managers, query registries and fetch a Git branch. A changed document
+blocks checks until its references are removed and reviewed again. Unlinking never
+uninstalls or deletes package documents. Relink an existing document after the last
+unlink. Transfer shared ownership and remove incoming and outgoing links before deletion.
+
+For npm, provide ordered absolute client directories with repeated `--root` or use
+the process PATH. The default lookup follows the current PATH at each check and
+confirmation. Explicit roots keep their original order. Only canonical Unix global layouts with unambiguous launchers
+are supported. Windows shim execution is unavailable. Stable x.y.z releases can
+be compared automatically. An upgrade can run package hooks and may leave partial
+changes. Check the report for disk and launcher verification. No program invocation
+is inferred from registration. CLI and desktop update checks include linked programs
+once per instance. Skill updates never apply program upgrades. A program approval
+covers one plan, including the owner and all affected users.
+
+After building, run `python3 scripts/testing/npm-dependency.py` for a real npm
+upgrade with a temporary prefix and a synthetic package from a loopback registry.
+Only this test deliberately launches the fixture executable.

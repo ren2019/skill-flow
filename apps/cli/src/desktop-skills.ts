@@ -1,3 +1,4 @@
+import { dependencyRequest } from "./dependency-service.js";
 import fs from "node:fs/promises";
 import type { JsonObject } from "@skill-flow/shared-types/protocol";
 import { getStateRoot, getTargetScanRoots } from "@skill-flow/integration/utils/constants";
@@ -165,6 +166,26 @@ async function tool(store: StateStore, input: JsonObject) {
 export async function desktopSkills(input: JsonObject) {
   const store = new StateStore(getStateRoot());
   switch(input.op) {
+    case "dependencies": {
+      const fields = Object.fromEntries(["skill","program","target","role","confirm","npm","bin","prefix"]
+        .filter(key => input[key] !== undefined).map(key => [key, text(input[key])]));
+      const data = await dependencyRequest({ action: text(input.action), ...fields });
+      if ("confirmation" in data) {
+        if ("plan" in data && data.plan === null) {
+          return { confirmation: null, summary: [data.package, data.current, "已是最新，无需升级。"].join(" "),
+            details: JSON.stringify(data, null, 2) };
+        }
+        const summary = "plan" in data
+          ? [data.package, data.current, "→", data.latest ?? data.update, "\n", data.instance, "\n",
+              data.plan.executable, ...data.plan.args, ...(data.prefix ? ["--prefix", data.prefix] : []),
+              "\n", data.plan.impact, "\n", data.reason].join(" ")
+          : [data.config.package, "current" in data ? data.current : "", "\n", data.instance, "\n",
+              data.config.manager, data.config.source, "\n", data.config.managerSha256,
+              "\n", "将保存引用，后续检查技能时会调用该管理器。"].join(" ");
+        return { confirmation: data.confirmation, summary, details: JSON.stringify(data, null, 2) };
+      }
+      return data;
+    }
     case "modified": return {groups:await modifiedSkills(store)};
     case "rule": return rule(store,text(input.id));
     case "toggle": return store.withMutationLock(()=>rule(store,text(input.id),text(input.action),text(input.token)));

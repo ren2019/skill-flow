@@ -6,7 +6,7 @@ import { getStateRoot } from "@skill-flow/integration/utils/constants";
 import { isPathInside } from "@skill-flow/integration/utils/fs";
 import { StateStore } from "@skill-flow/storage/state-store";
 import { candidates, inspect } from "./external-check.js";
-import { checks, runManager, type PackageConfig } from "./package-config.js";
+import { checks, launcherLookup, runManager, type PackageConfig } from "./package-config.js";
 
 type Receipt = {
   state: "installed" | "absent" | "unknown" | "failed";
@@ -49,6 +49,8 @@ async function receipt(c: PackageConfig, executable: string): Promise<Receipt> {
       if (!Object.hasOwn(data.dependencies, c.package)) return absent;
       const pkg = data.dependencies[c.package];
       if (typeof pkg?.version !== "string" || !version.test(pkg.version) || pkg.invalid || pkg.missing) return unknown;
+      if (c.prefix && (pkg.path !== path.join(c.prefix, "lib/node_modules", c.package) ||
+          await fs.realpath(pkg.path) !== pkg.path || pkg.link || pkg.name !== c.package)) return unknown;
       if (typeof pkg.path === "string" && path.isAbsolute(pkg.path)) {
         for (const { name } of c.cli) {
           const file = pkg.bin?.[name];
@@ -127,8 +129,9 @@ async function skillStatus(c: PackageConfig) {
 export async function observe(c: PackageConfig, executable: string, running?: string) {
   const owner = await receipt(c, executable);
   const app = c.app ? await appStatus(c.app, running) : null;
-  const cli = await Promise.all(c.cli.map(async ({ name, entry, roots }) => {
-    const lookup = await candidates(roots.map(root => path.join(root, name)), true);
+  const cli = await Promise.all(c.cli.map(async row => {
+    const { name, entry } = row;
+    const lookup = await launcherLookup(c, row);
     const file = lookup.selected;
     const expected = app ? app.launcher?.realPath : owner.bins[name];
     const matched = expected && file?.realPath === expected && owner.state === "installed";

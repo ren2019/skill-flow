@@ -107,11 +107,13 @@ struct UpstreamButton: View {
 
     private func overview(_ audit: Audit) -> some View {
         let sub = audit.subscription
+        let version = sub.version ?? sub.installed.map { String($0.prefix(12)) } ?? "未知"
+        let fixed = sub.versionMode == "pinned" ? "（固定）" : ""
+        let pinned = sub.pinnedInList ? "开" : "关"
+        let summary = "当前版本  \(version)\(fixed)    列表置顶  \(pinned)"
         return VStack(alignment: .leading, spacing: 10) {
             Text("订阅  " + (sub.url ?? id)).textSelection(.enabled)
-            Text("当前版本  " + (sub.version ?? sub.installed.map { String($0.prefix(12)) } ?? "未知") +
-                 (sub.versionMode == "pinned" ? "（固定）" : "") + "    列表置顶  " + (sub.pinnedInList ? "开" : "关"))
-                .foregroundStyle(.secondary)
+            Text(summary).foregroundStyle(.secondary)
             Divider()
             HStack {
                 Text("有变化 \(audit.changed)").foregroundStyle(Color.accentColor)
