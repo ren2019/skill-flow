@@ -49,6 +49,8 @@ async function receipt(c: PackageConfig, executable: string): Promise<Receipt> {
       if (!Object.hasOwn(data.dependencies, c.package)) return absent;
       const pkg = data.dependencies[c.package];
       if (typeof pkg?.version !== "string" || !version.test(pkg.version) || pkg.invalid || pkg.missing) return unknown;
+      if (c.prefix && (pkg.path !== path.join(c.prefix, "lib/node_modules", c.package) ||
+          await fs.realpath(pkg.path) !== pkg.path || pkg.link || pkg.name !== c.package)) return unknown;
       if (typeof pkg.path === "string" && path.isAbsolute(pkg.path)) {
         for (const { name } of c.cli) {
           const file = pkg.bin?.[name];

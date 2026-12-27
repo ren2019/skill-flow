@@ -11,6 +11,7 @@ type Entry = { entry: string; name: string; roots: string[] };
 export type PackageConfig = {
   manager: "brew" | "npm" | "uv";
   managerSha256: string;
+  prefix?: string;
   package: string;
   source: string;
   git?: { commit: string; module: string; localOrigin?: string };
@@ -40,8 +41,11 @@ function exact(args: unknown, ...allowed: string[][]) {
 
 // The reviewed document chooses argv, never an interpreter, shell string or
 // executable path. Restrict each transport to single-package operations.
-function validate(c: PackageConfig) {
-  keys(c, ["manager", "managerSha256", "package", "source", "git", "install", "update", "check", "app", "cli", "skills"]);
+export function validate(c: PackageConfig) {
+  keys(c, ["manager", "prefix", "managerSha256", "package", "source", "git", "install", "update", "check", "app", "cli", "skills"]);
+  if (c.prefix !== undefined) {
+    requireValid(c.manager === "npm" && text(c.prefix) && path.isAbsolute(c.prefix) && path.resolve(c.prefix) === c.prefix);
+  }
   const name = c.package;
   requireValid(text(name) && text(c.source) && text(c.managerSha256) && /^[a-f0-9]{64}$/.test(c.managerSha256));
   if (c.git !== undefined) {
@@ -127,7 +131,8 @@ export async function managerPath(c: PackageConfig) {
 
 export async function runManager(c: PackageConfig, executable: string, args: string[], write = false) {
   if (await managerPath(c) !== executable) throw new Error("Manager changed.");
-  const { stdout } = await promisify(execFile)(executable, args, {
+  const argv = c.prefix ? [...args, "--prefix", c.prefix] : args;
+  const { stdout } = await promisify(execFile)(executable, argv, {
     shell: false, cwd: os.homedir(), timeout: write ? 120000 : 10000, maxBuffer: 4 * 1024 * 1024,
     env: { HOME: os.homedir(), CI: "1", PATH: [path.dirname(process.execPath), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(path.delimiter),
       HOMEBREW_NO_AUTO_UPDATE: "1", HOMEBREW_NO_INSTALL_UPGRADE: "1", HOMEBREW_NO_INSTALL_CLEANUP: "1", HOMEBREW_NO_ANALYTICS: "1",

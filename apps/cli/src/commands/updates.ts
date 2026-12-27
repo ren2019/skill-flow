@@ -1,3 +1,4 @@
+import { withDependencyChecks } from "../dependency-service.js";
 import type { Command } from "commander";
 import type { UpdateResolution } from "@skill-flow/domain/types";
 import type { SkillFlowApp } from "@skill-flow/query/runtime";
@@ -17,10 +18,10 @@ export function registerUpdateCommands(program: Command, getApp: () => SkillFlow
       sourceIds: string[],
       options: { includeExternal?: boolean; json?: boolean },
     ) => {
-      const result = await getApp().checkUpdates({
+      const result = await withDependencyChecks(await getApp().checkUpdates({
         ...(sourceIds.length > 0 ? { sourceIds } : {}),
         ...(options.includeExternal ? { includeExternal: true } : {}),
-      });
+      }), sourceIds);
       if (!result.ok) {
         emitFailure({
           command: "check-updates",
@@ -42,6 +43,7 @@ export function registerUpdateCommands(program: Command, getApp: () => SkillFlow
       }
 
       console.log(`Checked ${result.data.items.length} source(s) (status: ${result.data.status})`);
+      if ("dependencies" in result.data) console.log(JSON.stringify(result.data.dependencies, null, 2));
       for (const item of result.data.items) {
         console.log(
           `  ${item.sourceId}  status:${item.status}  +${item.added.length}  -${item.removed.length}  ~${item.changed.length}  localChanges:${item.localChanges.length}`,
@@ -99,7 +101,7 @@ export function registerUpdateCommands(program: Command, getApp: () => SkillFlow
       }
 
       if (options.dryRun) {
-        const checked = await app.previewUpdateCheck(ids ? { sourceIds: ids } : {});
+        const checked = await withDependencyChecks(await app.previewUpdateCheck(ids ? { sourceIds: ids } : {}), ids);
         if (!checked.ok) {
           emitFailure({
             command: "update",
@@ -124,6 +126,7 @@ export function registerUpdateCommands(program: Command, getApp: () => SkillFlow
           return;
         }
         console.log(`Dry-run update check: ${checked.data.items.length} source(s) (status: ${checked.data.status})`);
+        if ("dependencies" in checked.data) console.log(JSON.stringify(checked.data.dependencies, null, 2));
         for (const item of checked.data.items) {
           console.log(
             `  ${item.sourceId}  status:${item.status}  +${item.added.length}  -${item.removed.length}  ~${item.changed.length}  localChanges:${item.localChanges.length}`,

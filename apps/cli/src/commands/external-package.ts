@@ -62,7 +62,7 @@ export async function packagePreview(id: string, options: Options) {
   const args = inspected ? (action === "update" ? inspected.git.build : config.check) :
     action === "adopt" ? ["install", "--cask", "--adopt", config.package] :
     action === "install" ? config.install : action === "update" ? config.update : config.check;
-  const plan = { id, file, review, action, manager: config.manager, executable, args, package: config.package,
+  const plan = { id, file, review, action, ...(config.prefix && { prefix: config.prefix }), manager: config.manager, executable, args, package: config.package,
     source: config.source, scope: "global", components: { app: config.app, cli: config.cli, skills: config.skills },
     ...(inspected && { git: inspected.git }),
     impact: inspected ? inspected.impact : action === "adopt" ? "Ask Brew to register the existing App. Stop on refusal. No fallback." :

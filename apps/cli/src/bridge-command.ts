@@ -1,3 +1,4 @@
+import { withDependencyChecks } from "./dependency-service.js";
 import { desktopSkills } from "./desktop-skills.js";
 import {
   BRIDGE_COMMAND_NAMES,
@@ -125,7 +126,7 @@ const bridgeCommandHandlers = {
     const payload = expectObjectPayload(request.payload, "desktop-skills");
     if (payload.op === "preview") {
       const ids = parseOptionalStringArray(payload.sourceIds,"sourceIds");
-      return runBridgeResult(request, () => app.previewUpdateCheck(ids?.length ? {sourceIds:ids} : {}));
+      return runBridgeResult(request, async () => withDependencyChecks(await app.previewUpdateCheck(ids?.length ? {sourceIds:ids} : {}), ids));
     }
     return runBridgeValue(request, () => desktopSkills(payload));
   },
@@ -423,12 +424,12 @@ const bridgeCommandHandlers = {
     const projectIds = parseOptionalStringArray(payload?.projectIds, "check-updates.projectIds");
     const includeExternal = expectOptionalBoolean(payload?.includeExternal, "includeExternal", "check-updates");
     const forceScan = expectOptionalBoolean(payload?.forceScan, "forceScan", "check-updates");
-    return runBridgeResult(request, () => app.checkUpdates({
+    return runBridgeResult(request, async () => withDependencyChecks(await app.checkUpdates({
       ...(sourceIds ? { sourceIds } : {}),
       ...(projectIds ? { projectIds } : {}),
       ...(includeExternal !== undefined ? { includeExternal } : {}),
       ...(forceScan !== undefined ? { forceScan } : {}),
-    }));
+    }), sourceIds));
   },
   uninstall: async (app, request) => {
     const payload = expectObjectPayload(request.payload, "uninstall");

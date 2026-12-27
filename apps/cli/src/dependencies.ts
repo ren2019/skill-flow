@@ -12,6 +12,10 @@ export type Request = {
   program?: string;
   role?: string;
   confirm?: string;
+  npm?: string;
+  bin?: string;
+  prefix?: string;
+  roots?: string[];
 };
 
 export function instancePath(file: string) {
