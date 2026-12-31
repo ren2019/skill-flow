@@ -26,7 +26,10 @@ import { ExternalSourceLifecycle } from "@skill-flow/core-engine/services/extern
 import {
   ProtectedGroupOperationService,
 } from "@skill-flow/core-engine/services/protected-group-operation-service";
-import { SourceAuthorityService } from "@skill-flow/core-engine/services/source-authority-service";
+import {
+  SourceAuthorityService,
+  type SourceUpdatePrecheckResult,
+} from "@skill-flow/core-engine/services/source-authority-service";
 import type { StateStore } from "@skill-flow/storage/state-store";
 import type { ImportPreparationCacheStore } from "@skill-flow/storage/import-preparation-cache-store";
 import { ImportPreparationService } from "@skill-flow/core-engine/services/import-preparation-service";
@@ -329,17 +332,29 @@ export class SourceLifecycle {
       cloneAuthorityManifest,
       cloneLockFile,
     } = this.dependencies;
-    const precheck = await sourceAuthorityService.precheckUpdateSources(sourceIds, onProgress);
-    if (!precheck.ok) {
-      return fail(precheck.errors, precheck.warnings);
-    }
-
     const initialState = await stateStore.readState();
     const requestedIds = sourceIds?.length
       ? [...new Set(sourceIds)]
       : initialState.manifest.sources
         .filter((source) => source.ownership !== "external")
         .map((source) => source.id);
+    const checks = new Map((checked ?? []).map((item) => [item.sourceId, item]));
+    const precheckIds = requestedIds.filter(
+      (sourceId) => !(checks.get(sourceId)?.status === "check-failed"
+        && initialState.lockFile.sources[sourceId]?.revision.provider === "git"),
+    );
+    const precheck = precheckIds.length > 0
+      ? await sourceAuthorityService.precheckUpdateSources(precheckIds, onProgress)
+      : ok<SourceUpdatePrecheckResult>({
+        unchanged: [],
+        updateRequiredSourceIds: [],
+        remoteChangedSourceIds: [],
+        precheckFallbackSourceIds: [],
+      });
+    if (!precheck.ok) {
+      return fail(precheck.errors, precheck.warnings);
+    }
+
     const externalSourceIds = sourceIds?.length
       ? []
       : initialState.manifest.sources
@@ -371,7 +386,6 @@ export class SourceLifecycle {
     ]);
     const hardErrors: Array<{ code: string; message: string }> = [];
 
-    const checks = new Map((checked ?? []).map((item) => [item.sourceId, item]));
     for (const sourceId of requestedIds) {
       const item = checks.get(sourceId);
       const revision = item?.upstreamRevision;
