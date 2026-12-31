@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from "vitest";
 import fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { SkillFlowApp } from "@skill-flow/query/runtime";
 import { StateStore } from "@skill-flow/storage/state-store";
 import { invocationDoc, modifiedSkills, privateRecord, rule } from "@skill-flow/query/invocation";
@@ -11,10 +12,10 @@ import { desktopSkills } from "../desktop-skills.js";
 describe.sequential("native skill controls", () => {
   const sandbox = useSkillFlowSandbox();
 
-  async function setup() {
+  async function setup(gitSource = false) {
     const repo = await createRepo(sandbox.sandboxRoot, {"demo/SKILL.md":skillDoc("demo","Short local example.")});
     const app = new SkillFlowApp();
-    expect((await app.addSource(repo,{sourceIdOverride:"sample",project:false})).ok).toBe(true);
+    expect((await app.addSource(gitSource ? pathToFileURL(repo).href : repo,{sourceIdOverride:"sample",project:false})).ok).toBe(true);
     const store = new StateStore(sandbox.stateRoot);
     const state = await store.readState();
     const leaf = state.lockFile.leafInventory.find(l=>l.sourceId==="sample")!;
@@ -54,22 +55,34 @@ describe.sequential("native skill controls", () => {
     expect(await fs.readFile(file,"utf8")).toContain("local edit");
   });
 
-  test("real dual replay needs current approval and blocks conflicting upstream changes",async()=>{
-    const {app,repo,toggle,store,leaf,file}=await setup();
+  test.each([false, true])("real dual replay needs approval and blocks conflicting upstream changes (Git source: %s)",async(gitSource)=>{
+    const {app,repo,toggle,store,leaf,file}=await setup(gitSource);
     await toggle("auto");
     await toggle("sync");
     const incoming=path.join(repo,"demo/SKILL.md");
     const commit=()=>{git(repo,["add","."]);git(repo,["commit","-m","fixture"]);};
     await fs.appendFile(incoming,"\nnew body\n");commit();
+    const beforeState=await store.readState();
+    const beforeFiles=(await fs.readdir(sandbox.stateRoot,{recursive:true})).sort();
     const check=await app.previewUpdateCheck({sourceIds:["sample"]});
     expect(check.ok, JSON.stringify(check.errors)).toBe(true);
     if(!check.ok)return;
     expect(check.data.codexReplay?.items).toHaveLength(2);
+    expect(await store.readState()).toEqual(beforeState);
+    expect((await fs.readdir(sandbox.stateRoot,{recursive:true})).sort()).toEqual(beforeFiles);
     expect((await app.updateSources(["sample"])).errors[0]?.code).toBe("CODEX_REPLAY_CONFIRMATION_REQUIRED");
     const updated=await app.updateSources(["sample"],undefined,{confirmPolicies:check.data.codexReplay!.confirmation});
     expect(updated.ok,JSON.stringify(updated.errors)).toBe(true);
     expect(await fs.readFile(file,"utf8")).toContain("new body");
     expect((await rule(store,leaf.id)).codex).toBe(false);
+    const unchangedFiles=(await fs.readdir(sandbox.stateRoot,{recursive:true})).sort();
+    const unchanged=await app.previewUpdateCheck({sourceIds:["sample"]});
+    expect(unchanged.ok,JSON.stringify(unchanged.errors)).toBe(true);
+    if(unchanged.ok) {
+      expect(unchanged.data.status).toBe("up-to-date");
+      expect(unchanged.data.codexReplay?.items).toHaveLength(2);
+    }
+    expect((await fs.readdir(sandbox.stateRoot,{recursive:true})).sort()).toEqual(unchangedFiles);
     await fs.writeFile(incoming,(await fs.readFile(incoming,"utf8")).replace("---\n","---\ndisable-model-invocation: false\n"));commit();
     expect((await app.previewUpdateCheck({sourceIds:["sample"]})).errors[0]?.code).toBe("CODEX_REPLAY_BLOCKED");
   });
