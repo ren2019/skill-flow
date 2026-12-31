@@ -1954,10 +1954,12 @@ description: |
   });
 
   test("renames cross-group projections when linkName matches but content differs", async () => {
-    const repoA = await createRepo(sandbox.sandboxRoot, {
+    const repoA = path.join(sandbox.sandboxRoot, "GroupA");
+    const repoB = path.join(sandbox.sandboxRoot, "GroupB");
+    await writeRepoFiles(repoA, {
       "browse/SKILL.md": skillDoc("browse", "Browser flow from A."),
     });
-    const repoB = await createRepo(sandbox.sandboxRoot, {
+    await writeRepoFiles(repoB, {
       "browse/SKILL.md": skillDoc("browse", "Browser flow from B."),
     });
     const app = new SkillFlowApp();
@@ -2003,19 +2005,9 @@ description: |
     });
     expect(secondApply.ok).toBe(true);
 
-    expect(
-      await pathExists(path.join(process.env.SKILL_FLOW_TARGET_CLAUDE_CODE!, "browse")),
-    ).toBe(false);
-    expect(
-      await pathExists(
-        path.join(process.env.SKILL_FLOW_TARGET_CLAUDE_CODE!, `${sourceA}-browse`),
-      ),
-    ).toBe(true);
-    expect(
-      await pathExists(
-        path.join(process.env.SKILL_FLOW_TARGET_CLAUDE_CODE!, `${sourceB}-browse`),
-      ),
-    ).toBe(true);
+    const names = await fs.readdir(process.env.SKILL_FLOW_TARGET_CLAUDE_CODE!);
+    expect(names).not.toContain("browse");
+    expect(names).toEqual(expect.arrayContaining(["GroupA-browse", "GroupB-browse"]));
   });
 
   test("doctor reports unavailable target paths", async () => {

@@ -11,6 +11,7 @@
     "test:desktop": "cd apps/desktop-mac && swift test -Xswiftc -warnings-as-errors",
     "verify:invariants": "node scripts/testing/verify-invariants.mjs",
     "check": "npm run build && npm test && npm run verify:invariants && npm run test:desktop",
+    "check:macos": "bash scripts/testing/verify-macos.sh",
     "audit:agent-text": "node scripts/testing/inventory-agent-text.mjs",
     "audit:agent-text:json": "node scripts/testing/inventory-agent-text.mjs --json",
     "cli:install-local": "node scripts/release/install-local-cli.mjs",

@@ -265,6 +265,8 @@ npm run build
 npm test
 ```
 
+このフォークでは PR と `main` へのプッシュを Ubuntu で検証します。マージ前にコードをレビューし、同じコミットに対して Mac で `npm run check:macos` を実行して、結果を PR に記録してください。[検証手順](docs/RELEASE_PROCESS.md#4-验证源码)を参照してください。
+
 CLI 開発ループ：
 
 ```bash
