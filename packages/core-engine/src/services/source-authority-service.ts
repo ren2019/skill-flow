@@ -31,6 +31,7 @@ import type {
   SourceCheckoutService,
 } from "./source-checkout-service.js";
 import type { AddSourceOptions } from "./source-types.js";
+import { isGitCommitSha } from "./git-update-checkout.js";
 import { resolveManagedCheckoutOwnership } from "../internal/managed-checkout-policy.js";
 
 export type SourceAuthorityServiceOptions = {
@@ -61,6 +62,7 @@ type SourceUpdateOptions = {
   checkoutBackupPath?: string;
   retainCheckoutBackup?: boolean;
   skipGitRemotePrecheck?: boolean;
+  expectedGitCommit?: string;
 };
 
 type SourceUpdateTarget =
@@ -537,6 +539,7 @@ export class SourceAuthorityService {
           if (
             remoteCommit
             && remoteCommit === lockedCommit
+            && (!options.expectedGitCommit || options.expectedGitCommit === remoteCommit)
           ) {
             const integrity = await this.inspectCheckoutIntegrity(
               lock,
@@ -568,9 +571,13 @@ export class SourceAuthorityService {
           sourceIdOverride: sourceId,
           displayNameOverride: source.displayName,
           ...(lock.originBranch ? { originBranch: lock.originBranch } : {}),
+          ...(source.requestedPath ? { path: source.requestedPath } : {}),
         },
         checkoutPath: tempCheckoutPath,
         existingCheckoutPath: lock.localPath,
+        ...(source.kind === "git" && isGitCommitSha(lockedCommit) ? {
+          gitUpdate: { lockedCommit, ...(options.expectedGitCommit ? { expectedRemoteCommit: options.expectedGitCommit } : {}) },
+        } : {}),
         allowEmptyLeafs: true,
       });
       if (!prepared.ok) {
@@ -581,6 +588,13 @@ export class SourceAuthorityService {
         failed.push({ sourceId, code, message });
         warnings.push(...prepared.warnings);
         warnings.push({ code: "SOURCE_UPDATE_FAILED", message });
+        continue;
+      }
+      if (options.expectedGitCommit && source.kind === "git" && prepared.data.commitSha !== options.expectedGitCommit) {
+        await removePath(prepared.data.checkoutPath).catch(() => {});
+        const failure = { code: "SOURCE_REMOTE_REVISION_CHANGED", message: `Remote Git revision changed for '${sourceId}' since the update check; check again.` };
+        hardFailures.push(failure);
+        failed.push({ sourceId, ...failure });
         continue;
       }
       warnings.push(...prepared.warnings);
@@ -642,6 +656,9 @@ export class SourceAuthorityService {
         continue;
       }
 
+      if (source.kind === "git" && prepared.data.commitSha) {
+        await this.options.checkoutService.discardInstalledGitUpdateCache(sourceId, source.locator, prepared.data.commitSha, lock.originBranch);
+      }
       appliedCheckoutCount += 1;
       nextLockFile = candidateLockFile;
       warnings.push(...committed.warnings);
