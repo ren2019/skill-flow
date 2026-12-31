@@ -281,6 +281,8 @@ npm run build
 npm test
 ```
 
+本 fork 在 Ubuntu 上自动检查 PR 和推送到 `main` 的提交。合并前请先审查代码，再在 Mac 上对该提交运行 `npm run check:macos` 并在 PR 中记录结果。详见[验证源码](docs/RELEASE_PROCESS.md#4-验证源码)。
+
 CLI 开发调试：
 
 ```bash
