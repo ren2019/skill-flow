@@ -72,27 +72,7 @@ sha256.txt
 
 ## 4. 验证源码
 
-最小完整发布检查：
-
-```bash
-npm run build
-npm test
-npm run verify:invariants
-npm run test:desktop
-bash scripts/testing/smoke-desktop-updater.sh
-```
-
-说明：
-
-- `npm run test:desktop` 会以 `-Xswiftc -warnings-as-errors` 执行 `apps/desktop-mac` 的 `swift test`，与 GitHub CI 保持一致。
-- 也可以用 `npm run check` 串行执行前四条，但真正发布前以上五项都必须通过。
-- 如需快速本地排查桌面 bridge 协议（注意 `protocolVersion` 必须为 `"1.0"`），可执行：
-
-```bash
-node apps/cli/dist/desktop-bridge.js --json --request '{"protocolVersion":"1.0","requestId":"diag-1","command":"list","payload":{}}'
-```
-
-## 5. 提交并推送发布 commit
+准备发布时，先在本地提交本次发布的改动。普通 PR 直接验证已审查的提交。
 
 ```bash
 git status --short
@@ -100,10 +80,34 @@ git diff --stat
 git add <本次发布相关文件>
 git diff --cached --stat
 git commit -m "chore: release v<version>"
-git push origin HEAD
 ```
 
 提交前确认 `git diff --cached` 没有无关文件，尤其不要把 `dist/`、本地缓存、临时打包目录加进去。
+
+本 fork 的 PR 和 `main` 推送在 Ubuntu 24.04 上使用 Node 22、Git 和 SQLite CLI。自动检查依次执行 `npm ci`、`npm run build`、`npm test`、`npm run verify:invariants`，以及发布和测试脚本的 Bash 语法检查。依赖 Apple `plutil` 读取真实应用元数据的 CLI 用例只在 macOS 上运行。
+
+合并和发布前，在 Mac 上审查待验证提交及其脚本，确认本地 HEAD 与预期提交一致，然后运行：
+
+```bash
+git rev-parse HEAD
+npm run check:macos
+```
+
+- 该命令使用 HEAD 的临时源码副本和独立的 HOME、临时目录与 Skill Flow 状态目录。它拒绝已跟踪文件的未提交改动，不包含未跟踪文件。它会执行仓库代码，不能作为运行不可信 PR 的安全沙箱。
+- 本地检查包含脚本语法、依赖安装、`npm run check`（构建、全部 TypeScript 测试、不变量、Swift 测试且警告视为错误）及离线更新器冒烟测试。退出时删除临时副本，保留可复用的工具缓存。要额外运行批量更新进度端到端测试，可在具备 `/opt/homebrew/bin/node` 的 Mac 上设置 `SKILL_FLOW_RUN_PROGRESS_E2E=1`。
+- 在 PR 或发布记录中写明提交 SHA、系统和工具版本、测试结果及跳过原因。确认 Ubuntu 和本地 Mac 两边均通过后再合并。PR 验证使用分支 HEAD。合并前检查目标分支是否有影响本次改动的新提交，如有则先同步并重新验证。提交变化后重新验证新版本。发布时验证实际发布提交。此流程不改变 npm 发布工作流。
+
+- 如需快速本地排查桌面 bridge 协议（注意 `protocolVersion` 必须为 `"1.0"`），可执行：
+
+```bash
+node apps/cli/dist/desktop-bridge.js --json --request '{"protocolVersion":"1.0","requestId":"diag-1","command":"list","payload":{}}'
+```
+
+## 5. 推送已验证的发布 commit
+
+```bash
+git push origin HEAD
+```
 
 推送后先确认该发布 commit 的 GitHub Actions CI 状态为绿色再继续打 tag / 发布 Release：
 

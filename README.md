@@ -307,6 +307,8 @@ npm run build
 npm test
 ```
 
+On this fork, pull requests and pushes to `main` run portable checks on Ubuntu. Before merging, review the code and run `npm run check:macos` on the same commit on a Mac. Record the result in the PR. See [verification and release checks](docs/RELEASE_PROCESS.md#4-验证源码).
+
 CLI dev loop:
 
 ```bash

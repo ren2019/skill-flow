@@ -157,7 +157,18 @@ describe.sequential("reviewed external package", () => {
     await unexecuted();
   });
 
-  test("separate adoption, refusal, Air disk/runtime split, self-update, private Skill and data preservation", async () => {
+  test("rejects an unreadable app identity without authorizing adoption", async () => {
+    await bundle();
+    await fs.writeFile(path.join(app, "Contents/Info.plist"), "invalid plist");
+    const args = [...await document(cask()), "--action", "adopt"];
+    expect(cli(args, 4)).toMatchObject({ reason: "app-identity-unverified", adoptionConsent: null });
+    expect(await writes()).toEqual([]);
+    await unexecuted();
+  });
+
+  const macBundleTest = test.runIf(process.platform === "darwin");
+
+  macBundleTest("separate adoption, refusal, Air disk/runtime split, self-update, private Skill and data preservation", async () => {
     const launch = await bundle();
     const link = path.join(client, "ego-browser");
     await fs.symlink(launch, link);
@@ -250,7 +261,7 @@ describe.sequential("reviewed external package", () => {
     await expect(fs.stat(path.join(home, "calls"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  test("invalidates a preview when registration, configuration, manager or actual CLI ownership changes", async () => {
+  macBundleTest("invalidates a preview when registration, configuration, manager or actual CLI ownership changes", async () => {
     const config = cask();
     const review = await document(config);
     const launch = await bundle();
@@ -278,7 +289,7 @@ describe.sequential("reviewed external package", () => {
     await unexecuted();
   });
 
-  test("no foreign bundle, redirected helper or broken manager can authorize adoption", async () => {
+  macBundleTest("no foreign bundle, redirected helper or broken manager can authorize adoption", async () => {
     const args = [...await document(cask()), "--action", "adopt"];
     await bundle(disk, "com.microsoft.VSCode");
     expect(cli(args, 4)).toMatchObject({ reason: "app-identity-unverified", adoptionConsent: null });
@@ -325,7 +336,7 @@ describe.sequential("reviewed external package", () => {
     return [...await document(cask()), "--action", "update"];
   }
 
-  test.each(["empty", "other", "extra", "blank", "padded", "error", "wrong-code", "signal", "timeout"])(
+  macBundleTest.each(["empty", "other", "extra", "blank", "padded", "error", "wrong-code", "signal", "timeout"])(
     "Brew outdated stays unverified on %s", async mode => {
       const result = cli(await updateFixture(mode), 4, 20000);
       expect(result).toMatchObject({ reason: "update-unverified", confirmation: null });
@@ -335,7 +346,7 @@ describe.sequential("reviewed external package", () => {
     }, 25000,
   );
 
-  test("Brew outdated exit 1 does not excuse a write returning the same name and exit 1", async () => {
+  macBundleTest("Brew outdated exit 1 does not excuse a write returning the same name and exit 1", async () => {
     const args = await updateFixture("yes");
     await fs.writeFile(path.join(home, "write-error"), "fail");
     const preview = cli(args);
@@ -345,7 +356,7 @@ describe.sequential("reviewed external package", () => {
     expect(await writes()).toEqual(["upgrade --cask ego-lite"]);
   });
 
-  test("Brew outdated rechecks before writing and rejects a changed plan", async () => {
+  macBundleTest("Brew outdated rechecks before writing and rejects a changed plan", async () => {
     const args = await updateFixture("zero");
     const preview = cli(args);
     expect(preview.before.owner.outdated).toBe(true);
@@ -355,7 +366,7 @@ describe.sequential("reviewed external package", () => {
     expect(await writes()).toEqual([]);
   });
 
-  test("reviewed update requires an outdated receipt and never invokes the helper", async () => {
+  macBundleTest("reviewed update requires an outdated receipt and never invokes the helper", async () => {
     const launch = await bundle();
     await fs.symlink(launch, path.join(client, "ego-browser"));
     await fs.writeFile(path.join(home, "receipt"), "ego-lite " + disk);
