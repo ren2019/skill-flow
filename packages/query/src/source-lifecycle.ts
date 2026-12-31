@@ -19,6 +19,7 @@ import type {
   SourceUpdateResult,
   SourceUpdateResultItem,
   SourceUpdateProgress,
+  UpdateCheckItem,
   Warning,
 } from "@skill-flow/domain/types";
 import { ExternalSourceLifecycle } from "@skill-flow/core-engine/services/external-source-lifecycle";
@@ -316,6 +317,7 @@ export class SourceLifecycle {
     sourceIds?: string[],
     onProgress?: (progress: SourceUpdateProgress) => void,
     replays: Replay[] = [],
+    checked: UpdateCheckItem[] = [],
   ): Promise<Result<SourceUpdateResult>> {
     const {
       stateStore,
@@ -369,7 +371,21 @@ export class SourceLifecycle {
     ]);
     const hardErrors: Array<{ code: string; message: string }> = [];
 
+    const checks = new Map(checked.map((item) => [item.sourceId, item]));
     for (const sourceId of requestedIds) {
+      const item = checks.get(sourceId);
+      const revision = item?.upstreamRevision;
+      const expectedGitCommit = revision?.provider === "git" ? revision.commit : undefined;
+      if (item?.status === "check-failed" && initialState.lockFile.sources[sourceId]?.revision.provider === "git") {
+        const error = {
+          code: item.diagnostics[0]?.code ?? "UPDATE_CHECK_FAILED",
+          message: item.diagnostics[0]?.message ?? "Unable to verify the Git source.",
+        };
+        hardErrors.push(error);
+        failed.push({ sourceId, ...error });
+        onProgress?.({ sourceId, phase: "failed" });
+        continue;
+      }
       const unchanged = unchangedBySourceId.get(sourceId);
       if (unchanged) {
         updatedItems.push(unchanged);
@@ -418,6 +434,7 @@ export class SourceLifecycle {
             promote: async (transaction) => {
               const updated = await sourceAuthorityService.updateSources([sourceId], {
                 ...(skipRemotePrecheckSourceIds.has(sourceId) ? { skipGitRemotePrecheck: true } : {}),
+                ...(expectedGitCommit ? { expectedGitCommit } : {}),
                 checkoutBackupPath: transaction.checkoutBackupPath,
                 retainCheckoutBackup: true,
               });
