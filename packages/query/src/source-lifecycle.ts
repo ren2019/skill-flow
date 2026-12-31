@@ -317,7 +317,7 @@ export class SourceLifecycle {
     sourceIds?: string[],
     onProgress?: (progress: SourceUpdateProgress) => void,
     replays: Replay[] = [],
-    checked: UpdateCheckItem[] = [],
+    checked?: readonly UpdateCheckItem[],
   ): Promise<Result<SourceUpdateResult>> {
     const {
       stateStore,
@@ -371,7 +371,7 @@ export class SourceLifecycle {
     ]);
     const hardErrors: Array<{ code: string; message: string }> = [];
 
-    const checks = new Map(checked.map((item) => [item.sourceId, item]));
+    const checks = new Map((checked ?? []).map((item) => [item.sourceId, item]));
     for (const sourceId of requestedIds) {
       const item = checks.get(sourceId);
       const revision = item?.upstreamRevision;

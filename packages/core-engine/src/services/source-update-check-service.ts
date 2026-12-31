@@ -31,7 +31,7 @@ export type SourceUpdateCheckOptions = {
   projectIds?: string[];
   includeExternal?: boolean;
   forceScan?: boolean;
-  /** When false, return the check result without writing the rebuildable update-check cache. */
+  /** When false, return the check result without writing the rebuildable update-check or Git object cache. */
   persistCache?: boolean;
 };
 
@@ -142,9 +142,12 @@ export class SourceUpdateCheckService {
         ...(lock.originBranch ? { originBranch: lock.originBranch } : {}),
       },
       existingSources,
-      ...(source.kind === "git" && lock.revision.provider === "git" && isGitCommitSha(lock.revision.commit) ? {
+      ...(source.kind === "git" ? {
         existingCheckoutPath: lock.localPath,
-        gitUpdate: { lockedCommit: lock.revision.commit, ...(options.persistCache === false ? { persistCache: false } : {}) },
+        gitUpdate: {
+          ...(lock.revision.provider === "git" && isGitCommitSha(lock.revision.commit) ? { lockedCommit: lock.revision.commit } : {}),
+          ...(options.persistCache === false ? { persistCache: false } : {}),
+        },
       } : {}),
       suffix: "check",
       allowEmptyLeafs: true,
