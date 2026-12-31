@@ -481,6 +481,10 @@ export class SourceCheckoutService {
     }
   }
 
+  private getStateRoot(): string {
+    return path.dirname(this.options.sourceRoot);
+  }
+
   private getSourceRoot(kind: SourceCheckoutKind): string {
     return path.join(this.options.sourceRoot, kind);
   }
