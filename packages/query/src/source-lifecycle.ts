@@ -19,13 +19,17 @@ import type {
   SourceUpdateResult,
   SourceUpdateResultItem,
   SourceUpdateProgress,
+  UpdateCheckItem,
   Warning,
 } from "@skill-flow/domain/types";
 import { ExternalSourceLifecycle } from "@skill-flow/core-engine/services/external-source-lifecycle";
 import {
   ProtectedGroupOperationService,
 } from "@skill-flow/core-engine/services/protected-group-operation-service";
-import { SourceAuthorityService } from "@skill-flow/core-engine/services/source-authority-service";
+import {
+  SourceAuthorityService,
+  type SourceUpdatePrecheckResult,
+} from "@skill-flow/core-engine/services/source-authority-service";
 import type { StateStore } from "@skill-flow/storage/state-store";
 import type { ImportPreparationCacheStore } from "@skill-flow/storage/import-preparation-cache-store";
 import { ImportPreparationService } from "@skill-flow/core-engine/services/import-preparation-service";
@@ -316,6 +320,7 @@ export class SourceLifecycle {
     sourceIds?: string[],
     onProgress?: (progress: SourceUpdateProgress) => void,
     replays: Replay[] = [],
+    checked?: readonly UpdateCheckItem[],
   ): Promise<Result<SourceUpdateResult>> {
     const {
       stateStore,
@@ -327,17 +332,35 @@ export class SourceLifecycle {
       cloneAuthorityManifest,
       cloneLockFile,
     } = this.dependencies;
-    const precheck = await sourceAuthorityService.precheckUpdateSources(sourceIds, onProgress);
-    if (!precheck.ok) {
-      return fail(precheck.errors, precheck.warnings);
-    }
-
     const initialState = await stateStore.readState();
     const requestedIds = sourceIds?.length
       ? [...new Set(sourceIds)]
       : initialState.manifest.sources
         .filter((source) => source.ownership !== "external")
         .map((source) => source.id);
+    const checks = new Map((checked ?? []).map((item) => [item.sourceId, item]));
+    const failedGitSourceIds = new Set(
+      requestedIds.filter((sourceId) =>
+        checks.get(sourceId)?.status === "check-failed"
+        && initialState.lockFile.sources[sourceId]?.revision.provider === "git"),
+    );
+    const preflightCheck = await sourceAuthorityService.validateSourceUpdatePreflight(sourceIds);
+    if (!preflightCheck.ok) {
+      return fail(preflightCheck.errors, preflightCheck.warnings);
+    }
+    const precheckIds = requestedIds.filter((sourceId) => !failedGitSourceIds.has(sourceId));
+    const precheck = precheckIds.length > 0
+      ? await sourceAuthorityService.precheckUpdateSources(precheckIds, onProgress)
+      : ok<SourceUpdatePrecheckResult>({
+        unchanged: [],
+        updateRequiredSourceIds: [],
+        remoteChangedSourceIds: [],
+        precheckFallbackSourceIds: [],
+      });
+    if (!precheck.ok) {
+      return fail(precheck.errors, precheck.warnings);
+    }
+
     const externalSourceIds = sourceIds?.length
       ? []
       : initialState.manifest.sources
@@ -358,6 +381,7 @@ export class SourceLifecycle {
       }
     };
 
+    appendWarnings(preflightCheck.warnings);
     appendWarnings(precheck.warnings);
     const precheckFallbackSourceIds: string[] = [...precheck.data.precheckFallbackSourceIds];
     const unchangedBySourceId = new Map(
@@ -370,6 +394,19 @@ export class SourceLifecycle {
     const hardErrors: Array<{ code: string; message: string }> = [];
 
     for (const sourceId of requestedIds) {
+      const item = checks.get(sourceId);
+      const revision = item?.upstreamRevision;
+      const expectedGitCommit = revision?.provider === "git" ? revision.commit : undefined;
+      if (item?.status === "check-failed" && initialState.lockFile.sources[sourceId]?.revision.provider === "git") {
+        const error = {
+          code: item.diagnostics[0]?.code ?? "UPDATE_CHECK_FAILED",
+          message: item.diagnostics[0]?.message ?? "Unable to verify the Git source.",
+        };
+        hardErrors.push(error);
+        failed.push({ sourceId, ...error });
+        onProgress?.({ sourceId, phase: "failed" });
+        continue;
+      }
       const unchanged = unchangedBySourceId.get(sourceId);
       if (unchanged) {
         updatedItems.push(unchanged);
@@ -418,6 +455,7 @@ export class SourceLifecycle {
             promote: async (transaction) => {
               const updated = await sourceAuthorityService.updateSources([sourceId], {
                 ...(skipRemotePrecheckSourceIds.has(sourceId) ? { skipGitRemotePrecheck: true } : {}),
+                ...(expectedGitCommit ? { expectedGitCommit } : {}),
                 checkoutBackupPath: transaction.checkoutBackupPath,
                 retainCheckoutBackup: true,
               });
