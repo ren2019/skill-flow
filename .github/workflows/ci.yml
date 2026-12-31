@@ -19,6 +19,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -43,6 +44,8 @@ jobs:
         run: npm run build
 
       - name: Test TypeScript workspaces
+        env:
+          VITEST_MAX_WORKERS: 1
         run: npm test
 
       - name: Verify formal invariants
